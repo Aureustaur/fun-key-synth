@@ -1,9 +1,13 @@
+pub mod arp2600;
+pub mod compurhythm;
 pub mod drums;
 pub mod fm;
 pub mod fx;
+pub mod guitar;
 pub mod monologue;
 pub mod moog;
 pub mod multisample;
+pub mod organ;
 pub mod sampler;
 pub mod soundfont;
 pub mod tb303;
@@ -11,15 +15,19 @@ pub mod wavetable;
 
 use std::f32::consts::PI;
 
+pub use arp2600::Arp2600Synth;
+pub use compurhythm::CompuRhythmSynth;
 pub use drums::DrumMachine;
 pub use fm::FmSynth;
 pub use fx::MasterFx;
+pub use guitar::ElectricGuitarSynth;
 pub use monologue::MonologueSynth;
 pub use moog::MoogSynth;
 pub use multisample::{
     philharmonia_bank_loaded_count, philharmonia_bank_status, preload_philharmonia_bank_async,
     MultiSampleSynth, NUM_PHILHARMONIA_BANKS, PHILHARMONIA_PERC_LABELS,
 };
+pub use organ::HammondOrganSynth;
 pub use sampler::{
     generate_builtin_sample, generate_builtin_sample_stereo, load_audio_to_stereo_f32,
     load_wav_to_mono_f32, load_wav_to_stereo_f32, Sk1Sampler,
@@ -1167,6 +1175,175 @@ impl AmpCabSim {
         (
             in_l * (1.0 - amt) + wl * norm * amt,
             in_r * (1.0 - amt) + wr * norm * amt,
+        )
+    }
+}
+
+/// Authentic Leslie 122 Dual-Rotor Rotary Speaker (800 Hz crossover, inertial horn/drum spin-up,
+/// stereo Doppler delay modulation, directional air-horn lowpass tilt, and 122 tube warmth).
+#[derive(Debug, Clone)]
+pub struct LeslieRotary {
+    sample_rate: f32,
+    horn_angle: f32,
+    drum_angle: f32,
+    horn_hz: f32,
+    drum_hz: f32,
+    xover_lp_l: Biquad,
+    xover_lp_r: Biquad,
+    xover_hp_l: Biquad,
+    xover_hp_r: Biquad,
+    horn_buf_l: Vec<f32>,
+    horn_buf_r: Vec<f32>,
+    drum_buf_l: Vec<f32>,
+    drum_buf_r: Vec<f32>,
+    buf_pos: usize,
+    horn_tilt_l: f32,
+    horn_tilt_r: f32,
+}
+
+impl LeslieRotary {
+    pub fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(8000.0);
+        let cap = ((0.012 * sr).ceil() as usize).max(64);
+        let mut s = Self {
+            sample_rate: sr,
+            horn_angle: 0.0,
+            drum_angle: 0.25,
+            horn_hz: 0.78,
+            drum_hz: 0.68,
+            xover_lp_l: Biquad::new(),
+            xover_lp_r: Biquad::new(),
+            xover_hp_l: Biquad::new(),
+            xover_hp_r: Biquad::new(),
+            horn_buf_l: vec![0.0; cap],
+            horn_buf_r: vec![0.0; cap],
+            drum_buf_l: vec![0.0; cap],
+            drum_buf_r: vec![0.0; cap],
+            buf_pos: 0,
+            horn_tilt_l: 0.0,
+            horn_tilt_r: 0.0,
+        };
+        s.configure();
+        s
+    }
+
+    pub fn set_sample_rate(&mut self, sr: f32) {
+        self.sample_rate = sr.max(8000.0);
+        let cap = ((0.012 * self.sample_rate).ceil() as usize).max(64);
+        self.horn_buf_l.resize(cap, 0.0);
+        self.horn_buf_r.resize(cap, 0.0);
+        self.drum_buf_l.resize(cap, 0.0);
+        self.drum_buf_r.resize(cap, 0.0);
+        self.horn_buf_l.fill(0.0);
+        self.horn_buf_r.fill(0.0);
+        self.drum_buf_l.fill(0.0);
+        self.drum_buf_r.fill(0.0);
+        self.buf_pos = 0;
+        self.horn_tilt_l = 0.0;
+        self.horn_tilt_r = 0.0;
+        self.configure();
+    }
+
+    fn configure(&mut self) {
+        let sr = self.sample_rate;
+        self.xover_lp_l.set_lowpass(sr, 800.0, 0.7071);
+        self.xover_lp_r.set_lowpass(sr, 800.0, 0.7071);
+        self.xover_hp_l.set_highpass(sr, 800.0, 0.7071);
+        self.xover_hp_r.set_highpass(sr, 800.0, 0.7071);
+    }
+
+    #[inline]
+    pub fn process_stereo(
+        &mut self,
+        in_l: f32,
+        in_r: f32,
+        mix: f32,
+        speed: crate::model::LeslieSpeed,
+    ) -> (f32, f32) {
+        self.process_stereo_balanced(in_l, in_r, mix, speed, 0.5)
+    }
+
+    #[inline]
+    pub fn process_stereo_balanced(
+        &mut self,
+        in_l: f32,
+        in_r: f32,
+        mix: f32,
+        speed: crate::model::LeslieSpeed,
+        horn_balance: f32,
+    ) -> (f32, f32) {
+        let amt = mix.clamp(0.0, 1.0);
+        if amt <= 0.002 {
+            return (in_l, in_r);
+        }
+        let sr = self.sample_rate;
+        let (target_horn, target_drum) = match speed {
+            crate::model::LeslieSpeed::Brake => (0.0_f32, 0.0_f32),
+            crate::model::LeslieSpeed::Slow => (0.80, 0.68),
+            crate::model::LeslieSpeed::Fast => (6.75, 5.85),
+        };
+
+        // Authentic inertial acceleration & coast-down rates (horn accelerates faster than heavy bass drum)
+        let horn_tau = if target_horn > self.horn_hz { 1.05 } else { 1.65 };
+        let drum_tau = if target_drum > self.drum_hz { 2.40 } else { 3.40 };
+        self.horn_hz += (1.0 - (-1.0 / (horn_tau * sr)).exp()) * (target_horn - self.horn_hz);
+        self.drum_hz += (1.0 - (-1.0 / (drum_tau * sr)).exp()) * (target_drum - self.drum_hz);
+
+        self.horn_angle = (self.horn_angle + self.horn_hz / sr).fract();
+        self.drum_angle = (self.drum_angle + self.drum_hz / sr).fract();
+
+        // Warm 122 tube preamp saturation into 800 Hz crossover
+        let pre_l = 1.45 * soft_tanh(in_l * 1.15 / 1.45);
+        let pre_r = 1.45 * soft_tanh(in_r * 1.15 / 1.45);
+        let low_l = self.xover_lp_l.process(pre_l);
+        let low_r = self.xover_lp_r.process(pre_r);
+        let hi_l = self.xover_hp_l.process(pre_l);
+        let hi_r = self.xover_hp_r.process(pre_r);
+
+        let len = self.horn_buf_l.len();
+        self.horn_buf_l[self.buf_pos] = hi_l;
+        self.horn_buf_r[self.buf_pos] = hi_r;
+        self.drum_buf_l[self.buf_pos] = low_l;
+        self.drum_buf_r[self.buf_pos] = low_r;
+
+        // Quadrature stereo mic placement around spinning horn & drum rotors
+        let (h_sin_l, h_cos_l) = (self.horn_angle * std::f32::consts::TAU).sin_cos();
+        let (h_sin_r, h_cos_r) = ((self.horn_angle + 0.25) * std::f32::consts::TAU).sin_cos();
+        let (d_sin_l, d_cos_l) = (self.drum_angle * std::f32::consts::TAU).sin_cos();
+        let (d_sin_r, d_cos_r) = ((self.drum_angle + 0.25) * std::f32::consts::TAU).sin_cos();
+
+        let dh_l = (0.00185 + h_sin_l * 0.00105) * sr;
+        let dh_r = (0.00185 + h_sin_r * 0.00105) * sr;
+        let dd_l = (0.00105 + d_sin_l * 0.00052) * sr;
+        let dd_r = (0.00105 + d_sin_r * 0.00052) * sr;
+
+        let horn_del_l = read_ring_hermite(&self.horn_buf_l, self.buf_pos, dh_l);
+        let horn_del_r = read_ring_hermite(&self.horn_buf_r, self.buf_pos, dh_r);
+        let drum_del_l = read_ring_hermite(&self.drum_buf_l, self.buf_pos, dd_l);
+        let drum_del_r = read_ring_hermite(&self.drum_buf_r, self.buf_pos, dd_r);
+
+        // Directional horn dispersion (brighter facing mic, warmer off-axis)
+        let tilt_hz_l = (3_300.0 + h_cos_l * 2_700.0).clamp(750.0, sr * 0.43);
+        let tilt_hz_r = (3_300.0 + h_cos_r * 2_700.0).clamp(750.0, sr * 0.43);
+        self.horn_tilt_l += one_pole_coeff(tilt_hz_l, sr) * (horn_del_l - self.horn_tilt_l);
+        self.horn_tilt_r += one_pole_coeff(tilt_hz_r, sr) * (horn_del_r - self.horn_tilt_r);
+
+        let hb = horn_balance.clamp(0.0, 1.0);
+        let horn_w = 0.65 + hb * 0.70;
+        let drum_w = 1.35 - hb * 0.70;
+        let horn_am_l = (0.64 + 0.36 * h_cos_l) * horn_w;
+        let horn_am_r = (0.64 + 0.36 * h_cos_r) * horn_w;
+        let drum_am_l = (0.76 + 0.24 * d_cos_l) * drum_w;
+        let drum_am_r = (0.76 + 0.24 * d_cos_r) * drum_w;
+
+        let wet_l = (self.horn_tilt_l * horn_am_l + drum_del_l * drum_am_l) * 1.04;
+        let wet_r = (self.horn_tilt_r * horn_am_r + drum_del_r * drum_am_r) * 1.04;
+
+        self.buf_pos = (self.buf_pos + 1) % len;
+
+        (
+            in_l * (1.0 - amt) + wet_l * amt,
+            in_r * (1.0 - amt) + wet_r * amt,
         )
     }
 }

@@ -1815,6 +1815,9 @@ pub fn voice_preset_names(track: TrackId) -> &'static [&'static str] {
             "Lo-Fi Tape Kit",
             "Arena Stadium Kit",
             "Cinematic Hybrid",
+            "Roland CR-78 Classic",
+            "CR-78 Metal Disco",
+            "Hammond Auto-Vari",
         ],
         TrackId::Moog => &[
             "Warm Sub",
@@ -1847,6 +1850,8 @@ pub fn voice_preset_names(track: TrackId) -> &'static [&'static str] {
             "Orchestral Double Bass",
             "Pizzicato Bass",
             "Orchestral Tuba",
+            "Hammond Pedal Bass",
+            "CR-78 Tuned Percussion",
         ],
         TrackId::MoogPad => &[
             "Lush Pad",
@@ -1879,6 +1884,12 @@ pub fn voice_preset_names(track: TrackId) -> &'static [&'static str] {
             "Tape Lo-Fi Pad",
             "Ambient Cloud",
             "Jazz Sax Ensemble",
+            "Hammond B-3 Jazz",
+            "Hammond B-3 Gospel",
+            "Hammond Rock Leslie",
+            "Hammond Lounge Flute",
+            "CR-78 CompuRhythm Kit",
+            "CR-78 + B-3 Combo",
         ],
         TrackId::Monologue => &[
             "Pluck Arp",
@@ -1911,6 +1922,11 @@ pub fn voice_preset_names(track: TrackId) -> &'static [&'static str] {
             "Acoustic Mandolin",
             "Bluegrass Banjo",
             "Clean Tele Guitar",
+            "Hammond Perc Lead",
+            "CR-78 Auto-Rhythm",
+            "Hammond Auto-Rhythm",
+            "Hammond B-3 Classic",
+            "Hammond B-3 Gospel",
         ],
         TrackId::Tb303 => &[
             "Acid Squelch",
@@ -1969,24 +1985,28 @@ pub fn voice_preset_category(track: TrackId, idx: usize) -> &'static str {
         TrackId::Drums => match idx {
             11..=14 | 17 | 22 => "Acoustic",
             4 | 7 | 18 | 21 => "Retro / Linn",
+            24..=26 => "Retro / CR-78",
             _ => "Club / 808 / 909",
         },
         TrackId::Moog => match idx {
             14..=16 | 20..=22 => "FM & Digital",
             26..=29 => "Orchestral",
             5 => "Acoustic",
+            30..=31 => "Organ / Retro",
             _ => "Analog",
         },
         TrackId::MoogPad => match idx {
             14..=20 => "FM & Digital",
             1 | 10 | 21..=25 | 29 => "Orchestral",
             6 => "Acoustic",
+            30..=35 => "Organ / Retro",
             _ => "Analog",
         },
         TrackId::Monologue => match idx {
             1 | 14..=19 => "FM & Digital",
             6 | 11 | 22..=26 => "Orchestral",
             5 | 27..=29 => "Acoustic",
+            30..=34 => "Organ / Retro",
             _ => "Analog",
         },
         TrackId::Tb303 => "Acid",
@@ -2366,7 +2386,7 @@ pub fn apply_voice_preset(p: &mut Project, track: TrackId, preset_idx: usize) {
                     p.drums.voices[6].decay = 0.58;
                     p.drums.voices[7].decay = 0.72;
                 }
-                _ => {
+                23 => {
                     // Cinematic Hybrid
                     p.drums.set_hybrid();
                     p.drums.voices[0].model = DrumModel::Tr909;
@@ -2380,6 +2400,52 @@ pub fn apply_voice_preset(p: &mut Project, track: TrackId, preset_idx: usize) {
                     p.drums.voices[6].decay = 0.64;
                     p.drums.voices[7].decay = 0.74;
                 }
+                24 => {
+                    // Roland CR-78 Classic
+                    p.drums.set_all_model(DrumModel::Cr78);
+                    p.drums.voices[0].tune = 0.0;
+                    p.drums.voices[0].decay = 0.34;
+                    p.drums.voices[0].tone = 0.45;
+                    p.drums.voices[1].decay = 0.24;
+                    p.drums.voices[1].snappy = 0.74;
+                    p.drums.voices[2].level = 0.52;
+                    p.drums.voices[2].decay = 0.42;
+                    p.drums.voices[3].level = 0.48;
+                    p.drums.voices[3].decay = 0.30;
+                    p.drums.voices[4].level = 0.62;
+                    p.drums.voices[4].decay = 0.16;
+                    p.drums.voices[5].level = 0.58;
+                    p.drums.voices[5].decay = 0.38;
+                    p.drums.voices[6].level = 0.72;
+                    p.drums.voices[6].decay = 0.32;
+                }
+                25 => {
+                    // CR-78 Metal Disco
+                    p.drums.set_all_model(DrumModel::Cr78);
+                    p.drums.voices[0].tune = -1.5;
+                    p.drums.voices[0].decay = 0.44;
+                    p.drums.voices[0].tone = 0.62;
+                    p.drums.voices[1].snappy = 0.88;
+                    p.drums.voices[1].decay = 0.30;
+                    p.drums.voices[3].level = 0.50;
+                    p.drums.voices[4].level = 0.70;
+                    p.drums.voices[5].level = 0.76;
+                    p.drums.voices[5].decay = 0.52;
+                    p.drums.voices[5].tone = 0.78;
+                }
+                _ => {
+                    // Hammond Auto-Vari
+                    p.drums.set_all_model(DrumModel::HammondDrums);
+                    p.drums.voices[0].decay = 0.32;
+                    p.drums.voices[0].tone = 0.42;
+                    p.drums.voices[1].snappy = 0.68;
+                    p.drums.voices[1].decay = 0.28;
+                    p.drums.voices[2].level = 0.54;
+                    p.drums.voices[3].level = 0.46;
+                    p.drums.voices[4].level = 0.56;
+                    p.drums.voices[5].level = 0.58;
+                    p.drums.voices[6].level = 0.68;
+                }
             }
         }
         TrackId::Moog => {
@@ -2389,6 +2455,8 @@ pub fn apply_voice_preset(p: &mut Project, track: TrackId, preset_idx: usize) {
             p.moog.engine_morph = 0.45;
             p.moog.phaser_mix = 0.0;
             p.moog.amp_cab = 0.0;
+            p.moog.leslie_mix = 0.0;
+            p.moog.leslie_speed = super::LeslieSpeed::Slow;
             p.moog.poly_mode = false;
             p.moog.noise_level = 0.0;
             p.moog.lfo_to_pitch = 0.0;
@@ -2942,7 +3010,7 @@ pub fn apply_voice_preset(p: &mut Project, track: TrackId, preset_idx: usize) {
                     p.moog.amp_sustain = 0.20;
                     p.moog.amp_release = 0.12;
                 }
-                _ => {
+                29 => {
                     // Orchestral Tuba
                     p.moog.engine = super::SynthEngine::PhilharmoniaD50;
                     p.moog.engine_bank = 16;
@@ -2955,6 +3023,33 @@ pub fn apply_voice_preset(p: &mut Project, track: TrackId, preset_idx: usize) {
                     p.moog.amp_sustain = 0.82;
                     p.moog.amp_release = 0.20;
                 }
+                30 => {
+                    // Hammond Pedal Bass
+                    p.moog.engine = super::SynthEngine::HammondOrgan;
+                    p.moog.engine_bank = 0;
+                    p.moog.organ = super::OrganParams::from_bank(0);
+                    p.moog.engine_morph = 0.30;
+                    p.moog.cutoff = 1150.0;
+                    p.moog.resonance = 0.22;
+                    p.moog.drive = 0.28;
+                    p.moog.leslie_mix = 0.45;
+                    p.moog.leslie_speed = super::LeslieSpeed::Slow;
+                    p.moog.amp_attack = 0.004;
+                    p.moog.amp_sustain = 0.88;
+                    p.moog.amp_release = 0.14;
+                }
+                _ => {
+                    // CR-78 Tuned Percussion
+                    p.moog.engine = super::SynthEngine::CompuRhythm;
+                    p.moog.engine_bank = 1;
+                    p.moog.engine_morph = 0.52;
+                    p.moog.cutoff = 3800.0;
+                    p.moog.resonance = 0.24;
+                    p.moog.drive = 0.22;
+                    p.moog.amp_attack = 0.002;
+                    p.moog.amp_sustain = 0.55;
+                    p.moog.amp_release = 0.12;
+                }
             }
         }
         TrackId::MoogPad => {
@@ -2964,6 +3059,8 @@ pub fn apply_voice_preset(p: &mut Project, track: TrackId, preset_idx: usize) {
             p.moog_pad.engine_morph = 0.45;
             p.moog_pad.phaser_mix = 0.0;
             p.moog_pad.amp_cab = 0.0;
+            p.moog_pad.leslie_mix = 0.0;
+            p.moog_pad.leslie_speed = super::LeslieSpeed::Slow;
             p.moog_pad.poly_mode = true;
             p.moog_pad.noise_level = 0.0;
             p.moog_pad.lfo_to_pitch = 0.0;
@@ -3136,37 +3233,19 @@ pub fn apply_voice_preset(p: &mut Project, track: TrackId, preset_idx: usize) {
                     p.moog_pad.amp_release = 0.65;
                 }
                 6 => {
-                    // Electric Guitar (Real Chromatic Philharmonia Guitar + Warm Tube & 4x12 Cab)
-                    p.moog_pad.engine = super::SynthEngine::PhilharmoniaD50;
-                    p.moog_pad.engine_bank = 2;
-                    p.moog_pad.engine_morph = 0.18;
-                    p.moog_pad.amp_cab = 0.62;
-                    p.moog_pad.osc1_wave = MoogWave::TriSaw;
-                    p.moog_pad.osc2_wave = MoogWave::Saw;
-                    p.moog_pad.osc3_wave = MoogWave::Triangle;
-                    p.moog_pad.osc2_octave = 0;
-                    p.moog_pad.osc3_octave = 0;
-                    p.moog_pad.osc2_detune = 4.0;
-                    p.moog_pad.osc3_detune = -3.0;
-                    p.moog_pad.osc1_level = 0.86;
-                    p.moog_pad.osc2_level = 0.64;
-                    p.moog_pad.osc3_level = 0.52;
-                    p.moog_pad.noise_level = 0.03;
-                    p.moog_pad.cutoff = 4200.0;
-                    p.moog_pad.resonance = 0.18;
-                    p.moog_pad.env_amount = 0.34;
-                    p.moog_pad.key_track = 0.48;
-                    p.moog_pad.drive = 0.26;
-                    p.moog_pad.lfo_rate = 5.2;
-                    p.moog_pad.lfo_to_pitch = 0.014;
-                    p.moog_pad.filt_attack = 0.003;
-                    p.moog_pad.filt_decay = 0.24;
-                    p.moog_pad.filt_sustain = 0.34;
-                    p.moog_pad.filt_release = 0.24;
+                    // Electric Guitar (Physical-Modeled Humbucker + 12AX7 Marshall Crunch & 4x12 Cab)
+                    p.moog_pad.engine = super::SynthEngine::ElectricGuitar;
+                    p.moog_pad.engine_bank = 0;
+                    p.moog_pad.engine_morph = 0.25;
+                    p.moog_pad.amp_cab = 0.70;
+                    p.moog_pad.cutoff = 4400.0;
+                    p.moog_pad.resonance = 0.22;
+                    p.moog_pad.drive = 0.56;
+                    p.moog_pad.poly_mode = true;
                     p.moog_pad.amp_attack = 0.003;
-                    p.moog_pad.amp_decay = 0.85;
-                    p.moog_pad.amp_sustain = 0.35;
-                    p.moog_pad.amp_release = 0.28;
+                    p.moog_pad.amp_decay = 0.65;
+                    p.moog_pad.amp_sustain = 0.72;
+                    p.moog_pad.amp_release = 0.18;
                 }
                 7 => {
                     // Wurlitzer Keys (Warm Suitcase Wurli EP — subtle analog warmth, clean pocket)
@@ -3489,7 +3568,7 @@ pub fn apply_voice_preset(p: &mut Project, track: TrackId, preset_idx: usize) {
                     p.moog_pad.amp_sustain = 0.86;
                     p.moog_pad.amp_release = 0.95;
                 }
-                _ => {
+                29 => {
                     // Jazz Sax Ensemble
                     p.moog_pad.engine = super::SynthEngine::PhilharmoniaD50;
                     p.moog_pad.engine_bank = 4;
@@ -3498,6 +3577,93 @@ pub fn apply_voice_preset(p: &mut Project, track: TrackId, preset_idx: usize) {
                     p.moog_pad.amp_attack = 0.024;
                     p.moog_pad.amp_sustain = 0.82;
                     p.moog_pad.amp_release = 0.32;
+                }
+                30 => {
+                    // Hammond B-3 Jazz
+                    p.moog_pad.engine = super::SynthEngine::HammondOrgan;
+                    p.moog_pad.engine_bank = 0;
+                    p.moog_pad.organ = super::OrganParams::from_bank(0);
+                    p.moog_pad.engine_morph = 0.50;
+                    p.moog_pad.cutoff = 4200.0;
+                    p.moog_pad.resonance = 0.32;
+                    p.moog_pad.drive = 0.24;
+                    p.moog_pad.leslie_mix = 0.85;
+                    p.moog_pad.leslie_speed = super::LeslieSpeed::Slow;
+                    p.moog_pad.amp_attack = 0.004;
+                    p.moog_pad.amp_sustain = 0.94;
+                    p.moog_pad.amp_release = 0.14;
+                }
+                31 => {
+                    // Hammond B-3 Gospel
+                    p.moog_pad.engine = super::SynthEngine::HammondOrgan;
+                    p.moog_pad.engine_bank = 1;
+                    p.moog_pad.organ = super::OrganParams::from_bank(1);
+                    p.moog_pad.engine_morph = 0.64;
+                    p.moog_pad.cutoff = 5200.0;
+                    p.moog_pad.resonance = 0.42;
+                    p.moog_pad.drive = 0.36;
+                    p.moog_pad.leslie_mix = 0.90;
+                    p.moog_pad.leslie_speed = super::LeslieSpeed::Fast;
+                    p.moog_pad.amp_attack = 0.003;
+                    p.moog_pad.amp_sustain = 0.96;
+                    p.moog_pad.amp_release = 0.16;
+                }
+                32 => {
+                    // Hammond Rock Leslie
+                    p.moog_pad.engine = super::SynthEngine::HammondOrgan;
+                    p.moog_pad.engine_bank = 3;
+                    p.moog_pad.organ = super::OrganParams::from_bank(3);
+                    p.moog_pad.engine_morph = 0.58;
+                    p.moog_pad.cutoff = 3800.0;
+                    p.moog_pad.resonance = 0.28;
+                    p.moog_pad.drive = 0.62;
+                    p.moog_pad.amp_cab = 0.32;
+                    p.moog_pad.leslie_mix = 0.88;
+                    p.moog_pad.leslie_speed = super::LeslieSpeed::Fast;
+                    p.moog_pad.amp_attack = 0.003;
+                    p.moog_pad.amp_sustain = 0.94;
+                    p.moog_pad.amp_release = 0.12;
+                }
+                33 => {
+                    // Hammond Lounge Flute
+                    p.moog_pad.engine = super::SynthEngine::HammondOrgan;
+                    p.moog_pad.engine_bank = 6;
+                    p.moog_pad.organ = super::OrganParams::from_bank(6);
+                    p.moog_pad.engine_morph = 0.38;
+                    p.moog_pad.cutoff = 3400.0;
+                    p.moog_pad.resonance = 0.36;
+                    p.moog_pad.drive = 0.14;
+                    p.moog_pad.leslie_mix = 0.72;
+                    p.moog_pad.leslie_speed = super::LeslieSpeed::Slow;
+                    p.moog_pad.amp_attack = 0.006;
+                    p.moog_pad.amp_sustain = 0.90;
+                    p.moog_pad.amp_release = 0.18;
+                }
+                34 => {
+                    // CR-78 CompuRhythm Kit
+                    p.moog_pad.engine = super::SynthEngine::CompuRhythm;
+                    p.moog_pad.engine_bank = 0;
+                    p.moog_pad.engine_morph = 0.50;
+                    p.moog_pad.cutoff = 5600.0;
+                    p.moog_pad.resonance = 0.20;
+                    p.moog_pad.drive = 0.20;
+                    p.moog_pad.amp_attack = 0.002;
+                    p.moog_pad.amp_sustain = 0.85;
+                    p.moog_pad.amp_release = 0.12;
+                }
+                _ => {
+                    // CR-78 + B-3 Combo
+                    p.moog_pad.engine = super::SynthEngine::CompuRhythm;
+                    p.moog_pad.engine_bank = 5;
+                    p.moog_pad.engine_morph = 0.48;
+                    p.moog_pad.cutoff = 4200.0;
+                    p.moog_pad.resonance = 0.22;
+                    p.moog_pad.drive = 0.22;
+                    p.moog_pad.leslie_mix = 0.55;
+                    p.moog_pad.leslie_speed = super::LeslieSpeed::Slow;
+                    p.moog_pad.amp_attack = 0.004;
+                    p.moog_pad.amp_sustain = 0.90;
+                    p.moog_pad.amp_release = 0.16;
                 }
             }
         }
@@ -3508,6 +3674,8 @@ pub fn apply_voice_preset(p: &mut Project, track: TrackId, preset_idx: usize) {
             p.monologue.engine_morph = 0.45;
             p.monologue.phaser_mix = 0.0;
             p.monologue.amp_cab = 0.0;
+            p.monologue.leslie_mix = 0.0;
+            p.monologue.leslie_speed = super::LeslieSpeed::Slow;
             p.monologue.mod_mode = Osc2ModMode::Off;
             p.monologue.vco2_octave = 0;
             p.monologue.vco2_pitch = 0.0;
@@ -3625,30 +3793,19 @@ pub fn apply_voice_preset(p: &mut Project, track: TrackId, preset_idx: usize) {
                     p.monologue.lfo_int = 0.014;
                 }
                 5 => {
-                    // Electric Guitar Lead (Real Chromatic Philharmonia Guitar + Warm Tube & 4x12 Cab)
-                    p.monologue.engine = super::SynthEngine::PhilharmoniaD50;
-                    p.monologue.engine_bank = 2;
-                    p.monologue.engine_morph = 0.15;
-                    p.monologue.amp_cab = 0.56;
-                    p.monologue.phaser_mix = 0.14;
-                    p.monologue.vco1_wave = MonologueOscWave::Saw;
-                    p.monologue.vco2_wave = MonologueOscWave::Triangle;
-                    p.monologue.vco1_shape = 0.36;
-                    p.monologue.vco2_shape = 0.44;
-                    p.monologue.vco2_pitch = 0.05;
-                    p.monologue.vco1_level = 0.88;
-                    p.monologue.vco2_level = 0.72;
-                    p.monologue.cutoff = 3600.0;
-                    p.monologue.resonance = 0.16;
-                    p.monologue.eg_int = 0.32;
-                    p.monologue.eg_attack = 0.004;
-                    p.monologue.eg_decay = 0.55;
+                    // Electric Guitar Lead (Physical-Modeled Les Paul + Singing 12AX7 Tube Sustain)
+                    p.monologue.engine = super::SynthEngine::ElectricGuitar;
+                    p.monologue.engine_bank = 1;
+                    p.monologue.engine_morph = 0.38;
+                    p.monologue.amp_cab = 0.72;
+                    p.monologue.phaser_mix = 0.10;
+                    p.monologue.cutoff = 4800.0;
+                    p.monologue.resonance = 0.28;
+                    p.monologue.drive = 0.68;
+                    p.monologue.eg_attack = 0.003;
+                    p.monologue.eg_decay = 0.80;
                     p.monologue.amp_sustain = true;
-                    p.monologue.drive = 0.22;
-                    p.monologue.glide = 0.05;
-                    p.monologue.lfo_target = LfoTarget::Pitch;
-                    p.monologue.lfo_rate = 0.54;
-                    p.monologue.lfo_int = 0.018;
+                    p.monologue.glide = 0.04;
                 }
                 6 => {
                     // 70s String Lead (Real Chromatic Philharmonia Violin/Viola Ensemble)
@@ -3951,14 +4108,81 @@ pub fn apply_voice_preset(p: &mut Project, track: TrackId, preset_idx: usize) {
                     p.monologue.eg_decay = 0.24;
                     p.monologue.amp_sustain = false;
                 }
-                _ => {
-                    // Clean Tele Guitar
-                    p.monologue.engine = super::SynthEngine::PhilharmoniaD50;
+                29 => {
+                    // Clean Tele Guitar (Physical-Modeled Bridge Single-Coil + Fender Twin Spring)
+                    p.monologue.engine = super::SynthEngine::ElectricGuitar;
                     p.monologue.engine_bank = 2;
-                    p.monologue.engine_morph = 0.38;
-                    p.monologue.amp_cab = 0.35;
-                    p.monologue.cutoff = 4400.0;
-                    p.monologue.eg_decay = 0.42;
+                    p.monologue.engine_morph = 0.32;
+                    p.monologue.amp_cab = 0.45;
+                    p.monologue.cutoff = 5600.0;
+                    p.monologue.resonance = 0.18;
+                    p.monologue.drive = 0.20;
+                    p.monologue.eg_decay = 0.55;
+                    p.monologue.amp_sustain = true;
+                }
+                30 => {
+                    // Hammond Perc Lead
+                    p.monologue.engine = super::SynthEngine::HammondOrgan;
+                    p.monologue.engine_bank = 5;
+                    p.monologue.organ = super::OrganParams::from_bank(5);
+                    p.monologue.engine_morph = 0.62;
+                    p.monologue.cutoff = 4800.0;
+                    p.monologue.resonance = 0.30;
+                    p.monologue.drive = 0.32;
+                    p.monologue.leslie_mix = 0.82;
+                    p.monologue.leslie_speed = super::LeslieSpeed::Fast;
+                    p.monologue.eg_attack = 0.002;
+                    p.monologue.eg_decay = 0.25;
+                    p.monologue.amp_sustain = true;
+                }
+                31 => {
+                    // CR-78 Auto-Rhythm
+                    p.monologue.engine = super::SynthEngine::CompuRhythm;
+                    p.monologue.engine_bank = 2;
+                    p.monologue.engine_morph = 0.50;
+                    p.monologue.cutoff = 5400.0;
+                    p.monologue.resonance = 0.20;
+                    p.monologue.drive = 0.18;
+                    p.monologue.amp_sustain = true;
+                }
+                32 => {
+                    // Hammond Auto-Rhythm
+                    p.monologue.engine = super::SynthEngine::CompuRhythm;
+                    p.monologue.engine_bank = 4;
+                    p.monologue.engine_morph = 0.44;
+                    p.monologue.cutoff = 4600.0;
+                    p.monologue.resonance = 0.22;
+                    p.monologue.drive = 0.18;
+                    p.monologue.amp_sustain = true;
+                }
+                33 => {
+                    // Hammond B-3 Classic
+                    p.monologue.engine = super::SynthEngine::HammondOrgan;
+                    p.monologue.engine_bank = 0;
+                    p.monologue.organ = super::OrganParams::from_bank(0);
+                    p.monologue.engine_morph = 0.50;
+                    p.monologue.cutoff = 4200.0;
+                    p.monologue.resonance = 0.32;
+                    p.monologue.drive = 0.24;
+                    p.monologue.leslie_mix = 0.85;
+                    p.monologue.leslie_speed = super::LeslieSpeed::Slow;
+                    p.monologue.eg_attack = 0.003;
+                    p.monologue.eg_decay = 0.30;
+                    p.monologue.amp_sustain = true;
+                }
+                _ => {
+                    // Hammond B-3 Gospel
+                    p.monologue.engine = super::SynthEngine::HammondOrgan;
+                    p.monologue.engine_bank = 1;
+                    p.monologue.organ = super::OrganParams::from_bank(1);
+                    p.monologue.engine_morph = 0.64;
+                    p.monologue.cutoff = 5200.0;
+                    p.monologue.resonance = 0.42;
+                    p.monologue.drive = 0.36;
+                    p.monologue.leslie_mix = 0.90;
+                    p.monologue.leslie_speed = super::LeslieSpeed::Fast;
+                    p.monologue.eg_attack = 0.003;
+                    p.monologue.eg_decay = 0.32;
                     p.monologue.amp_sustain = true;
                 }
             }
@@ -4284,6 +4508,792 @@ pub fn apply_voice_preset(p: &mut Project, track: TrackId, preset_idx: usize) {
         }
         TrackId::MidiOut => {}
     }
+}
+
+/// Classic vintage hardware rhythm-box patterns (Roland CompuRhythm CR-78 & Hammond Auto-Vari).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClassicDrumPattern {
+    Cr78Rock1,
+    Cr78Disco,
+    Cr78BossaNova,
+    Cr78Samba,
+    Cr78Waltz,
+    Cr78Tango,
+    Cr78Rhumba,
+    Cr78Foxtrot,
+    Cr78Swing,
+    Cr78MetalBeat,
+    HammondGospel,
+    HammondLounge,
+}
+
+impl ClassicDrumPattern {
+    pub const ALL: [ClassicDrumPattern; 12] = [
+        ClassicDrumPattern::Cr78Rock1,
+        ClassicDrumPattern::Cr78Disco,
+        ClassicDrumPattern::Cr78BossaNova,
+        ClassicDrumPattern::Cr78Samba,
+        ClassicDrumPattern::Cr78Waltz,
+        ClassicDrumPattern::Cr78Tango,
+        ClassicDrumPattern::Cr78Rhumba,
+        ClassicDrumPattern::Cr78Foxtrot,
+        ClassicDrumPattern::Cr78Swing,
+        ClassicDrumPattern::Cr78MetalBeat,
+        ClassicDrumPattern::HammondGospel,
+        ClassicDrumPattern::HammondLounge,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            ClassicDrumPattern::Cr78Rock1 => "CR-78 Rock 1",
+            ClassicDrumPattern::Cr78Disco => "CR-78 Disco",
+            ClassicDrumPattern::Cr78BossaNova => "CR-78 Bossa Nova",
+            ClassicDrumPattern::Cr78Samba => "CR-78 Samba",
+            ClassicDrumPattern::Cr78Waltz => "CR-78 Waltz (3/4)",
+            ClassicDrumPattern::Cr78Tango => "CR-78 Tango",
+            ClassicDrumPattern::Cr78Rhumba => "CR-78 Rhumba",
+            ClassicDrumPattern::Cr78Foxtrot => "CR-78 Foxtrot",
+            ClassicDrumPattern::Cr78Swing => "CR-78 Swing",
+            ClassicDrumPattern::Cr78MetalBeat => "CR-78 Metal Beat",
+            ClassicDrumPattern::HammondGospel => "Hammond Gospel Shuffle",
+            ClassicDrumPattern::HammondLounge => "Hammond Lounge Cha-Cha",
+        }
+    }
+
+    pub const fn recommended_model(self) -> DrumModel {
+        match self {
+            ClassicDrumPattern::HammondGospel | ClassicDrumPattern::HammondLounge => {
+                DrumModel::HammondDrums
+            }
+            _ => DrumModel::Cr78,
+        }
+    }
+
+    pub const fn recommended_bpm(self) -> f32 {
+        match self {
+            ClassicDrumPattern::Cr78Rock1 => 114.0,
+            ClassicDrumPattern::Cr78Disco => 122.0,
+            ClassicDrumPattern::Cr78BossaNova => 116.0,
+            ClassicDrumPattern::Cr78Samba => 126.0,
+            ClassicDrumPattern::Cr78Waltz => 104.0,
+            ClassicDrumPattern::Cr78Tango => 112.0,
+            ClassicDrumPattern::Cr78Rhumba => 108.0,
+            ClassicDrumPattern::Cr78Foxtrot => 118.0,
+            ClassicDrumPattern::Cr78Swing => 128.0,
+            ClassicDrumPattern::Cr78MetalBeat => 120.0,
+            ClassicDrumPattern::HammondGospel => 106.0,
+            ClassicDrumPattern::HammondLounge => 114.0,
+        }
+    }
+}
+
+/// Generates an authentic 64-step (4-bar) classic CR-78 / Hammond Auto-Vari drum pattern
+/// with subtle bar-4 fill variations.
+pub fn generate_classic_drum_pattern(pattern: ClassicDrumPattern, seed: u32) -> DrumTrackSeq {
+    let mut seq = DrumTrackSeq::default();
+    let mut rng = Rng::new(seed ^ 0xC078_1978);
+    seq.step_count = StepCount::Steps64;
+    for lane in &mut seq.lanes {
+        lane.step_count = StepCount::Steps64;
+        lane.clear();
+    }
+
+    let set = |seq: &mut DrumTrackSeq, v: DrumVoiceId, step: usize, vel: f32, accent: bool| {
+        if step < 64 {
+            let st = &mut seq.lanes[v.index()].steps[step];
+            st.active = true;
+            st.velocity = vel.clamp(0.15, 1.0);
+            st.accent = accent;
+            st.probability = 1.0;
+            st.ratchet = 1;
+        }
+    };
+
+    for bar in 0..4 {
+        let base = bar * 16;
+        let is_fill = bar == 3;
+        match pattern {
+            ClassicDrumPattern::Cr78Rock1 => {
+                for &s in &[0, 8, 10] {
+                    set(&mut seq, DrumVoiceId::Kick, base + s, if s == 0 { 0.96 } else { 0.86 }, s == 0);
+                }
+                for &s in &[4, 12] {
+                    set(&mut seq, DrumVoiceId::Snare, base + s, 0.90, true);
+                }
+                for s in (0..16).step_by(2) {
+                    set(&mut seq, DrumVoiceId::ClosedHat, base + s, 0.62 + if s % 4 == 0 { 0.12 } else { 0.0 }, false);
+                }
+                for &s in &[2, 10] {
+                    set(&mut seq, DrumVoiceId::OpenHat, base + s, 0.56, false);
+                }
+                if is_fill {
+                    set(&mut seq, DrumVoiceId::Tom, base + 13, 0.78, false);
+                    set(&mut seq, DrumVoiceId::Tom, base + 14, 0.84, false);
+                    set(&mut seq, DrumVoiceId::Snare, base + 15, 0.86, true);
+                }
+            }
+            ClassicDrumPattern::Cr78Disco => {
+                for s in (0..16).step_by(4) {
+                    set(&mut seq, DrumVoiceId::Kick, base + s, 0.96, s == 0 || s == 8);
+                }
+                for &s in &[4, 12] {
+                    set(&mut seq, DrumVoiceId::Snare, base + s, 0.90, true);
+                }
+                for s in 0..16 {
+                    if s % 4 == 2 {
+                        set(&mut seq, DrumVoiceId::OpenHat, base + s, 0.72, false);
+                    } else {
+                        set(&mut seq, DrumVoiceId::ClosedHat, base + s, if s % 2 == 0 { 0.64 } else { 0.44 }, false);
+                    }
+                }
+                for &s in &[3, 11] {
+                    set(&mut seq, DrumVoiceId::CowbellRim, base + s, 0.60, false);
+                }
+                if bar == 0 {
+                    set(&mut seq, DrumVoiceId::Cymbal, base, 0.72, false);
+                }
+                if is_fill {
+                    set(&mut seq, DrumVoiceId::Tom, base + 14, 0.80, false);
+                    set(&mut seq, DrumVoiceId::Snare, base + 15, 0.78, false);
+                }
+            }
+            ClassicDrumPattern::Cr78BossaNova => {
+                // Iconic Phil Collins / CR-78 Bossa Nova groove!
+                for &s in &[0, 6, 8, 14] {
+                    set(&mut seq, DrumVoiceId::Kick, base + s, if s == 0 || s == 8 { 0.90 } else { 0.76 }, s == 0);
+                }
+                for &s in &[0, 3, 6, 10, 12] {
+                    set(&mut seq, DrumVoiceId::CowbellRim, base + s, if s == 0 || s == 10 { 0.84 } else { 0.72 }, s == 0);
+                }
+                for s in 0..16 {
+                    let vel = match s % 4 {
+                        0 => 0.68,
+                        2 => 0.56,
+                        _ => 0.40,
+                    };
+                    set(&mut seq, DrumVoiceId::ClosedHat, base + s, vel, false);
+                }
+                for &s in &[2, 7, 11, 14] {
+                    set(&mut seq, DrumVoiceId::Tom, base + s, if s == 2 { 0.74 } else { 0.62 }, false);
+                }
+                if is_fill {
+                    set(&mut seq, DrumVoiceId::Clap, base + 12, 0.64, false);
+                    set(&mut seq, DrumVoiceId::Tom, base + 15, 0.78, false);
+                }
+            }
+            ClassicDrumPattern::Cr78Samba => {
+                for &s in &[0, 3, 4, 8, 11, 12] {
+                    set(&mut seq, DrumVoiceId::Kick, base + s, if s % 4 == 0 { 0.94 } else { 0.64 }, s == 0);
+                }
+                for &s in &[0, 3, 6, 9, 12, 14] {
+                    set(&mut seq, DrumVoiceId::CowbellRim, base + s, 0.76, s == 0 || s == 6);
+                }
+                for s in 0..16 {
+                    set(&mut seq, DrumVoiceId::ClosedHat, base + s, if s % 2 == 0 { 0.68 } else { 0.48 }, false);
+                }
+                for &s in &[2, 6, 10, 14] {
+                    set(&mut seq, DrumVoiceId::Tom, base + s, 0.72, false);
+                }
+                set(&mut seq, DrumVoiceId::Clap, base + 7, 0.66, false);
+                if is_fill {
+                    set(&mut seq, DrumVoiceId::Clap, base + 15, 0.72, false);
+                }
+            }
+            ClassicDrumPattern::Cr78Waltz => {
+                // 3/4 feel mapped cleanly across 16 steps (beats at 0, 5, 10)
+                set(&mut seq, DrumVoiceId::Kick, base, 0.94, true);
+                for &s in &[5, 10] {
+                    set(&mut seq, DrumVoiceId::Snare, base + s, 0.78, false);
+                    set(&mut seq, DrumVoiceId::Tom, base + s + 1, 0.56, false);
+                }
+                for &s in &[0, 3, 5, 8, 10, 13] {
+                    set(&mut seq, DrumVoiceId::ClosedHat, base + s, 0.58, false);
+                }
+                if is_fill {
+                    set(&mut seq, DrumVoiceId::CowbellRim, base + 14, 0.68, false);
+                }
+            }
+            ClassicDrumPattern::Cr78Tango => {
+                // Habanera-inflected CR-78 Tango
+                for &s in &[0, 6, 8, 12] {
+                    set(&mut seq, DrumVoiceId::Kick, base + s, if s == 0 { 0.96 } else { 0.82 }, s == 0);
+                }
+                for &s in &[4, 12, 14] {
+                    set(&mut seq, DrumVoiceId::Snare, base + s, 0.86, s == 4);
+                }
+                set(&mut seq, DrumVoiceId::Clap, base + 10, 0.78, true);
+                for s in (0..16).step_by(2) {
+                    set(&mut seq, DrumVoiceId::ClosedHat, base + s, 0.58, false);
+                }
+                for &s in &[2, 10] {
+                    set(&mut seq, DrumVoiceId::CowbellRim, base + s, 0.68, false);
+                }
+            }
+            ClassicDrumPattern::Cr78Rhumba => {
+                for &s in &[0, 6, 8, 14] {
+                    set(&mut seq, DrumVoiceId::Kick, base + s, 0.90, s == 0);
+                }
+                for &s in &[0, 3, 6, 10, 12] {
+                    set(&mut seq, DrumVoiceId::CowbellRim, base + s, 0.76, false);
+                }
+                for &s in &[4, 12] {
+                    set(&mut seq, DrumVoiceId::Clap, base + s, 0.72, false);
+                }
+                for s in 0..16 {
+                    set(&mut seq, DrumVoiceId::ClosedHat, base + s, if s % 4 == 0 { 0.66 } else { 0.44 }, false);
+                }
+                for &s in &[2, 8, 11] {
+                    set(&mut seq, DrumVoiceId::Tom, base + s, 0.70, false);
+                }
+            }
+            ClassicDrumPattern::Cr78Foxtrot => {
+                for s in (0..16).step_by(4) {
+                    set(&mut seq, DrumVoiceId::Kick, base + s, if s % 8 == 0 { 0.92 } else { 0.74 }, s == 0);
+                }
+                for &s in &[4, 12] {
+                    set(&mut seq, DrumVoiceId::Snare, base + s, 0.78, false);
+                }
+                for &s in &[0, 4, 7, 8, 12, 15] {
+                    set(&mut seq, DrumVoiceId::ClosedHat, base + s, 0.60, false);
+                }
+                set(&mut seq, DrumVoiceId::Cymbal, base, 0.48, false);
+            }
+            ClassicDrumPattern::Cr78Swing => {
+                for s in (0..16).step_by(4) {
+                    set(&mut seq, DrumVoiceId::Kick, base + s, 0.86, s == 0);
+                }
+                for &s in &[4, 12] {
+                    set(&mut seq, DrumVoiceId::Snare, base + s, 0.82, true);
+                }
+                for &s in &[0, 4, 7, 8, 12, 15] {
+                    set(&mut seq, DrumVoiceId::Cymbal, base + s, if s % 4 == 0 { 0.66 } else { 0.50 }, false);
+                }
+                for &s in &[4, 12] {
+                    set(&mut seq, DrumVoiceId::ClosedHat, base + s, 0.64, false);
+                }
+                if is_fill {
+                    set(&mut seq, DrumVoiceId::Tom, base + 14, 0.74, false);
+                }
+            }
+            ClassicDrumPattern::Cr78MetalBeat => {
+                for &s in &[0, 6, 8] {
+                    set(&mut seq, DrumVoiceId::Kick, base + s, 0.94, s == 0);
+                }
+                for &s in &[4, 12] {
+                    set(&mut seq, DrumVoiceId::Snare, base + s, 0.88, true);
+                }
+                for s in 0..16 {
+                    if s % 2 == 0 {
+                        set(&mut seq, DrumVoiceId::OpenHat, base + s, if s % 4 == 2 { 0.78 } else { 0.58 }, s % 4 == 2);
+                    } else {
+                        set(&mut seq, DrumVoiceId::ClosedHat, base + s, 0.52, false);
+                    }
+                }
+                for &s in &[2, 10, 14] {
+                    set(&mut seq, DrumVoiceId::CowbellRim, base + s, 0.66, false);
+                }
+                if is_fill && rng.range(100) < 85 {
+                    set(&mut seq, DrumVoiceId::Clap, base + 15, 0.72, false);
+                }
+            }
+            ClassicDrumPattern::HammondGospel => {
+                // Swinging Hammond organ room shuffle
+                for &s in &[0, 7, 8, 10] {
+                    set(&mut seq, DrumVoiceId::Kick, base + s, if s == 0 { 0.92 } else { 0.76 }, s == 0);
+                }
+                for &s in &[4, 12] {
+                    set(&mut seq, DrumVoiceId::Snare, base + s, 0.82, true);
+                }
+                for &s in &[0, 3, 4, 7, 8, 11, 12, 15] {
+                    set(&mut seq, DrumVoiceId::ClosedHat, base + s, if s % 4 == 0 { 0.66 } else { 0.46 }, false);
+                }
+                for &s in &[2, 10] {
+                    set(&mut seq, DrumVoiceId::Clap, base + s, 0.58, false);
+                }
+                if is_fill {
+                    set(&mut seq, DrumVoiceId::Tom, base + 14, 0.72, false);
+                    set(&mut seq, DrumVoiceId::Snare, base + 15, 0.78, false);
+                }
+            }
+            ClassicDrumPattern::HammondLounge => {
+                // Classic Hammond Auto-Vari Lounge Cha-Cha
+                for &s in &[0, 6, 8] {
+                    set(&mut seq, DrumVoiceId::Kick, base + s, 0.88, s == 0);
+                }
+                for &s in &[4, 12, 14] {
+                    set(&mut seq, DrumVoiceId::Snare, base + s, 0.74, false);
+                }
+                for &s in &[2, 6, 10, 11] {
+                    set(&mut seq, DrumVoiceId::Clap, base + s, 0.68, false);
+                }
+                for &s in &[0, 3, 6, 10, 12] {
+                    set(&mut seq, DrumVoiceId::CowbellRim, base + s, 0.64, false);
+                }
+                for s in 0..16 {
+                    set(&mut seq, DrumVoiceId::ClosedHat, base + s, if s % 2 == 0 { 0.62 } else { 0.40 }, false);
+                }
+                set(&mut seq, DrumVoiceId::Tom, base + 14, 0.72, false);
+                set(&mut seq, DrumVoiceId::Tom, base + 15, 0.78, false);
+            }
+        }
+    }
+
+    seq
+}
+
+/// Combines all latched Roland CR-78 / Hammond Auto-Vari rhythm keys (diode-OR logic,
+/// just like pressing DISCO + WALTZ together on a real CR-78!), plus Bank A/B variation,
+/// Metallic Beat pulses, and Auto Fill-In cadence.
+pub fn generate_combined_classic_drum_pattern(
+    cr78: &crate::model::Cr78PanelState,
+    seed: u32,
+) -> DrumTrackSeq {
+    let mask = if cr78.latched_mask == 0 {
+        1u16 << 2
+    } else {
+        cr78.latched_mask
+    };
+    let mut seq = DrumTrackSeq::default();
+    seq.step_count = StepCount::Steps64;
+    for lane in &mut seq.lanes {
+        lane.step_count = StepCount::Steps64;
+        lane.clear();
+    }
+
+    for (idx, &cp) in ClassicDrumPattern::ALL.iter().enumerate() {
+        if (mask & (1u16 << idx)) == 0 {
+            continue;
+        }
+        let part = generate_classic_drum_pattern(cp, seed.wrapping_add(idx as u32 * 97));
+        for li in 0..8 {
+            for s in 0..64 {
+                let src = &part.lanes[li].steps[s];
+                if src.active {
+                    let dst = &mut seq.lanes[li].steps[s];
+                    dst.active = true;
+                    dst.velocity = dst.velocity.max(src.velocity);
+                    dst.accent |= src.accent;
+                    dst.probability = 1.0;
+                    dst.ratchet = 1;
+                }
+            }
+        }
+    }
+
+    // Bank B syncopated clave/bongo variation
+    if cr78.bank_b {
+        for bar in 0..4 {
+            let base = bar * 16;
+            for &s in &[2usize, 6, 11, 14] {
+                let cb = &mut seq.lanes[DrumVoiceId::CowbellRim.index()].steps[base + s];
+                if !cb.active {
+                    cb.active = true;
+                    cb.velocity = 0.62;
+                }
+            }
+            for &s in &[5usize, 13] {
+                let tm = &mut seq.lanes[DrumVoiceId::Tom.index()].steps[base + s];
+                if !tm.active {
+                    tm.active = true;
+                    tm.velocity = 0.58;
+                }
+            }
+        }
+    }
+
+    // Iconic CR-78 Metallic Beat shimmering 8th/16th/Syncopated pulses
+    if cr78.metallic_beat > 0.05 {
+        let m_vel = (0.42 + cr78.metallic_beat * 0.50).clamp(0.2, 0.95);
+        for bar in 0..4 {
+            let base = bar * 16;
+            for s in 0..16 {
+                let trig = match cr78.metal_beats_mode % 3 {
+                    1 => true, // 16th shimmer
+                    2 => matches!(s, 1 | 3 | 6 | 9 | 11 | 14), // Synco
+                    _ => s % 2 == 1 && (cr78.metallic_beat > 0.45 || s % 4 == 3), // 8th off-beats
+                };
+                if trig {
+                    let oh = &mut seq.lanes[DrumVoiceId::OpenHat.index()].steps[base + s];
+                    oh.active = true;
+                    oh.velocity = oh.velocity.max(m_vel);
+                }
+            }
+        }
+    }
+
+    // Fill rate: 0=Off, 1=Every 2 Bars, 2=Every 4 Bars
+    if cr78.fill_rate == 0 {
+        let bar3 = 3 * 16;
+        for s in 12..16 {
+            seq.lanes[DrumVoiceId::Tom.index()].steps[bar3 + s].active = false;
+        }
+    } else if cr78.fill_rate == 1 {
+        inject_cr78_manual_fill(&mut seq, 1);
+    }
+
+    seq
+}
+
+/// Writes an iconic 16th-note CR-78 bongo/snare/cymbal roll into the last 6 steps of `bar_idx % 4`.
+pub fn inject_cr78_manual_fill(seq: &mut DrumTrackSeq, bar_idx: usize) {
+    let base = (bar_idx % 4) * 16;
+    for &(step_off, voice, vel, acc) in &[
+        (10usize, DrumVoiceId::Tom, 0.72_f32, false),
+        (11, DrumVoiceId::Snare, 0.68, false),
+        (12, DrumVoiceId::Tom, 0.80, false),
+        (13, DrumVoiceId::Tom, 0.86, false),
+        (14, DrumVoiceId::Snare, 0.92, true),
+        (15, DrumVoiceId::Cymbal, 0.88, true),
+    ] {
+        if base + step_off < 64 {
+            let st = &mut seq.lanes[voice.index()].steps[base + step_off];
+            st.active = true;
+            st.velocity = vel;
+            st.accent = acc;
+        }
+    }
+}
+
+pub const DRUM_PRESET_NAMES_808: [&str; 6] = [
+    "Electro 808",
+    "Miami Bass",
+    "Boom Bap",
+    "Trap 808",
+    "Planet Rock",
+    "House 808",
+];
+
+pub const DRUM_PRESET_NAMES_909: [&str; 6] = [
+    "Chicago House",
+    "Detroit Techno",
+    "Acid 909",
+    "Rave Break",
+    "Garage 2-Step",
+    "Hard Trance",
+];
+
+pub const DRUM_PRESET_NAMES_LINN: [&str; 6] = [
+    "80s Pop",
+    "Prince Funk",
+    "Synthwave",
+    "Italo Disco",
+    "New Wave",
+    "Power Ballad",
+];
+
+/// Generates an authentic 4-bar (`Steps64`) rhythm pattern preset for `TR-808`, `TR-909`, or `LinnDrum`.
+pub fn generate_drum_machine_preset(model: DrumModel, preset_idx: usize) -> DrumTrackSeq {
+    let mut seq = DrumTrackSeq::default();
+    seq.step_count = StepCount::Steps64;
+    for lane in &mut seq.lanes {
+        lane.step_count = StepCount::Steps64;
+        lane.clear();
+    }
+    let set = |seq: &mut DrumTrackSeq, v: DrumVoiceId, step: usize, vel: f32, accent: bool| {
+        if step < 64 {
+            let st = &mut seq.lanes[v.index()].steps[step];
+            st.active = true;
+            st.velocity = vel.clamp(0.15, 1.0);
+            st.accent = accent;
+            st.probability = 1.0;
+            st.ratchet = 1;
+        }
+    };
+    let idx = preset_idx % 6;
+    for bar in 0..4 {
+        let b = bar * 16;
+        let fill = bar == 3;
+        match model {
+            DrumModel::Tr909 => match idx {
+                0 => {
+                    // Chicago House
+                    for s in (0..16).step_by(4) {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 0.96, s == 0 || s == 8);
+                    }
+                    for &s in &[4, 12] {
+                        set(&mut seq, DrumVoiceId::Snare, b + s, 0.90, true);
+                        set(&mut seq, DrumVoiceId::Clap, b + s, 0.84, true);
+                    }
+                    for s in 0..16 {
+                        if s % 4 == 2 {
+                            set(&mut seq, DrumVoiceId::OpenHat, b + s, 0.78, false);
+                        } else if s % 2 == 0 {
+                            set(&mut seq, DrumVoiceId::ClosedHat, b + s, 0.62, false);
+                        }
+                    }
+                }
+                1 => {
+                    // Detroit Techno
+                    for s in (0..16).step_by(4) {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 0.98, true);
+                    }
+                    for s in 0..16 {
+                        set(&mut seq, DrumVoiceId::ClosedHat, b + s, if s % 4 == 2 { 0.80 } else { 0.50 }, s % 4 == 2);
+                    }
+                    for &s in &[4, 12] {
+                        set(&mut seq, DrumVoiceId::Clap, b + s, 0.82, true);
+                    }
+                    for &s in &[3, 6, 11, 14] {
+                        set(&mut seq, DrumVoiceId::CowbellRim, b + s, 0.66, false);
+                    }
+                }
+                2 => {
+                    // Acid 909
+                    for &s in &[0, 4, 8, 12, 14] {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, if s == 14 { 0.74 } else { 0.96 }, s == 0);
+                    }
+                    for &s in &[4, 12] {
+                        set(&mut seq, DrumVoiceId::Snare, b + s, 0.92, true);
+                    }
+                    for s in 0..16 {
+                        if s % 4 == 2 {
+                            set(&mut seq, DrumVoiceId::OpenHat, b + s, 0.76, false);
+                        } else if s % 2 == 1 {
+                            set(&mut seq, DrumVoiceId::ClosedHat, b + s, 0.56, false);
+                        }
+                    }
+                }
+                3 => {
+                    // Rave Break
+                    for &s in &[0, 3, 6, 10, 14] {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 0.96, s == 0 || s == 10);
+                    }
+                    for &s in &[4, 7, 9, 12, 15] {
+                        set(&mut seq, DrumVoiceId::Snare, b + s, if s == 4 || s == 12 { 0.94 } else { 0.58 }, s == 4 || s == 12);
+                    }
+                    for s in (0..16).step_by(2) {
+                        set(&mut seq, DrumVoiceId::ClosedHat, b + s, 0.72, false);
+                    }
+                }
+                4 => {
+                    // Garage 2-Step
+                    for &s in &[0, 5, 10, 13] {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 0.95, s == 0);
+                    }
+                    for &s in &[4, 12] {
+                        set(&mut seq, DrumVoiceId::Snare, b + s, 0.88, true);
+                        set(&mut seq, DrumVoiceId::CowbellRim, b + s + 2, 0.60, false);
+                    }
+                    for s in 0..16 {
+                        if matches!(s, 2 | 6 | 10 | 14) {
+                            set(&mut seq, DrumVoiceId::OpenHat, b + s, 0.72, false);
+                        } else if s % 2 == 1 {
+                            set(&mut seq, DrumVoiceId::ClosedHat, b + s, 0.54, false);
+                        }
+                    }
+                }
+                _ => {
+                    // Hard Trance
+                    for s in (0..16).step_by(4) {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 1.0, true);
+                    }
+                    for &s in &[4, 12] {
+                        set(&mut seq, DrumVoiceId::Clap, b + s, 0.88, true);
+                    }
+                    for s in 0..16 {
+                        if s % 4 == 2 {
+                            set(&mut seq, DrumVoiceId::OpenHat, b + s, 0.82, false);
+                        } else {
+                            set(&mut seq, DrumVoiceId::ClosedHat, b + s, 0.58, false);
+                        }
+                    }
+                }
+            },
+            DrumModel::Linn80s | DrumModel::Acoustic => match idx {
+                0 => {
+                    // 80s Pop
+                    for &s in &[0, 8, 10] {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 0.94, s == 0);
+                    }
+                    for &s in &[4, 12] {
+                        set(&mut seq, DrumVoiceId::Snare, b + s, 0.92, true);
+                    }
+                    for s in (0..16).step_by(2) {
+                        set(&mut seq, DrumVoiceId::ClosedHat, b + s, if s % 4 == 0 { 0.78 } else { 0.56 }, false);
+                    }
+                    if fill {
+                        for &(so, vel) in &[(12, 0.78), (13, 0.84), (14, 0.90), (15, 0.95)] {
+                            set(&mut seq, DrumVoiceId::Tom, b + so, vel, so == 15);
+                        }
+                    }
+                }
+                1 => {
+                    // Prince Funk
+                    for &s in &[0, 3, 8, 11] {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 0.95, s == 0);
+                    }
+                    for &s in &[4, 12] {
+                        set(&mut seq, DrumVoiceId::Snare, b + s, 0.94, true);
+                        set(&mut seq, DrumVoiceId::Clap, b + s, 0.78, false);
+                    }
+                    for s in 0..16 {
+                        if matches!(s, 2 | 10) {
+                            set(&mut seq, DrumVoiceId::OpenHat, b + s, 0.72, false);
+                        } else if s % 2 == 0 {
+                            set(&mut seq, DrumVoiceId::ClosedHat, b + s, 0.64, false);
+                        }
+                    }
+                    for &s in &[6, 14] {
+                        set(&mut seq, DrumVoiceId::CowbellRim, b + s, 0.70, false);
+                    }
+                }
+                2 => {
+                    // Synthwave
+                    for s in (0..16).step_by(4) {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 0.96, s == 0 || s == 8);
+                    }
+                    for &s in &[4, 12] {
+                        set(&mut seq, DrumVoiceId::Snare, b + s, 0.94, true);
+                    }
+                    for s in 0..16 {
+                        set(&mut seq, DrumVoiceId::ClosedHat, b + s, if s % 2 == 0 { 0.72 } else { 0.44 }, false);
+                    }
+                    if fill {
+                        set(&mut seq, DrumVoiceId::Tom, b + 13, 0.82, false);
+                        set(&mut seq, DrumVoiceId::Tom, b + 14, 0.88, false);
+                        set(&mut seq, DrumVoiceId::Snare, b + 15, 0.95, true);
+                    }
+                }
+                3 => {
+                    // Italo Disco
+                    for s in (0..16).step_by(4) {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 0.96, s == 0);
+                    }
+                    for &s in &[4, 12] {
+                        set(&mut seq, DrumVoiceId::Clap, b + s, 0.90, true);
+                        set(&mut seq, DrumVoiceId::Snare, b + s, 0.82, false);
+                    }
+                    for &s in &[2, 6, 10, 14] {
+                        set(&mut seq, DrumVoiceId::OpenHat, b + s, 0.76, false);
+                        set(&mut seq, DrumVoiceId::CowbellRim, b + s, 0.64, false);
+                    }
+                }
+                4 => {
+                    // New Wave
+                    for &s in &[0, 4, 8, 10, 12] {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 0.92, s == 0);
+                    }
+                    for &s in &[4, 12] {
+                        set(&mut seq, DrumVoiceId::Snare, b + s, 0.90, true);
+                    }
+                    for s in (0..16).step_by(2) {
+                        set(&mut seq, DrumVoiceId::ClosedHat, b + s, 0.74, s % 4 == 2);
+                    }
+                }
+                _ => {
+                    // Power Ballad
+                    for &s in &[0, 6, 8] {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 0.94, s == 0);
+                    }
+                    set(&mut seq, DrumVoiceId::Snare, b + 4, 0.92, true);
+                    set(&mut seq, DrumVoiceId::Snare, b + 12, 0.96, true);
+                    for s in (0..16).step_by(4) {
+                        set(&mut seq, DrumVoiceId::ClosedHat, b + s, 0.68, false);
+                    }
+                    set(&mut seq, DrumVoiceId::Tom, b + 14, 0.82, false);
+                    set(&mut seq, DrumVoiceId::Tom, b + 15, 0.88, false);
+                }
+            },
+            _ => match idx {
+                // TR-808 patterns (0..=5)
+                0 => {
+                    // Electro 808
+                    for &s in &[0, 6, 10] {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 0.98, s == 0);
+                    }
+                    for &s in &[4, 12] {
+                        set(&mut seq, DrumVoiceId::Snare, b + s, 0.92, true);
+                        set(&mut seq, DrumVoiceId::Clap, b + s, 0.80, true);
+                    }
+                    for s in 0..16 {
+                        if s == 14 {
+                            set(&mut seq, DrumVoiceId::OpenHat, b + s, 0.78, false);
+                        } else if s % 2 == 0 {
+                            set(&mut seq, DrumVoiceId::ClosedHat, b + s, 0.70, false);
+                        }
+                    }
+                    for &s in &[2, 8, 11] {
+                        set(&mut seq, DrumVoiceId::CowbellRim, b + s, 0.74, s == 8);
+                    }
+                }
+                1 => {
+                    // Miami Bass
+                    for &s in &[0, 3, 6, 10, 12] {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 1.0, s == 0 || s == 10);
+                    }
+                    for &s in &[4, 12] {
+                        set(&mut seq, DrumVoiceId::Snare, b + s, 0.90, true);
+                    }
+                    for s in 0..16 {
+                        set(&mut seq, DrumVoiceId::ClosedHat, b + s, if s % 4 == 0 { 0.78 } else { 0.50 }, false);
+                    }
+                    for &s in &[2, 9, 14] {
+                        set(&mut seq, DrumVoiceId::CowbellRim, b + s, 0.68, false);
+                    }
+                }
+                2 => {
+                    // Boom Bap
+                    for &s in &[0, 7, 8, 10] {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 0.96, s == 0);
+                    }
+                    for &s in &[4, 12] {
+                        set(&mut seq, DrumVoiceId::Snare, b + s, 0.94, true);
+                    }
+                    for s in (0..16).step_by(2) {
+                        set(&mut seq, DrumVoiceId::ClosedHat, b + s, if s % 4 == 0 { 0.72 } else { 0.54 }, false);
+                    }
+                    set(&mut seq, DrumVoiceId::OpenHat, b + 14, 0.70, false);
+                }
+                3 => {
+                    // Trap 808
+                    for &s in &[0, 6, 11, 14] {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 1.0, s == 0);
+                    }
+                    set(&mut seq, DrumVoiceId::Snare, b + 8, 0.94, true);
+                    for s in 0..16 {
+                        set(&mut seq, DrumVoiceId::ClosedHat, b + s, if s % 2 == 0 { 0.72 } else { 0.52 }, false);
+                    }
+                    seq.lanes[DrumVoiceId::ClosedHat.index()].steps[b + 15].ratchet = 3;
+                }
+                4 => {
+                    // Planet Rock
+                    for &s in &[0, 3, 6, 10, 14] {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 0.96, s == 0);
+                    }
+                    for &s in &[4, 12] {
+                        set(&mut seq, DrumVoiceId::Snare, b + s, 0.92, true);
+                        set(&mut seq, DrumVoiceId::Clap, b + s, 0.86, true);
+                    }
+                    for &s in &[0, 2, 4, 6, 8, 10, 12, 14] {
+                        set(&mut seq, DrumVoiceId::CowbellRim, b + s, if s % 4 == 0 { 0.80 } else { 0.62 }, false);
+                    }
+                    for &s in &[2, 6, 10, 14] {
+                        set(&mut seq, DrumVoiceId::ClosedHat, b + s, 0.66, false);
+                    }
+                }
+                _ => {
+                    // House 808
+                    for s in (0..16).step_by(4) {
+                        set(&mut seq, DrumVoiceId::Kick, b + s, 0.96, s == 0 || s == 8);
+                    }
+                    for &s in &[4, 12] {
+                        set(&mut seq, DrumVoiceId::Clap, b + s, 0.88, true);
+                    }
+                    for s in 0..16 {
+                        if s % 4 == 2 {
+                            set(&mut seq, DrumVoiceId::OpenHat, b + s, 0.74, false);
+                        } else if s % 2 == 0 {
+                            set(&mut seq, DrumVoiceId::ClosedHat, b + s, 0.58, false);
+                        }
+                    }
+                }
+            },
+        }
+        if bar == 0 {
+            set(&mut seq, DrumVoiceId::Cymbal, b, 0.68, false);
+        }
+    }
+    seq
 }
 
 /// Generates an idiomatic, groovy, swing-friendly 64-step (4-bar) drum beat

@@ -117,6 +117,7 @@ pub struct MasterFx {
     repeat_phase: usize,
     repeat_anchor: usize,
     repeat_was_active: bool,
+    repeat_mix: f32,
     glitch_counter: usize,
     glitch_hold_l: f32,
     glitch_hold_r: f32,
@@ -265,6 +266,7 @@ impl MasterFx {
             repeat_phase: 0,
             repeat_anchor: 0,
             repeat_was_active: false,
+            repeat_mix: 0.0,
             glitch_counter: 0,
             glitch_hold_l: 0.0,
             glitch_hold_r: 0.0,
@@ -543,30 +545,51 @@ impl MasterFx {
             xr *= gate;
         }
 
-        // 4. Stereo Beat Repeat / Stutter
-        let repeat = params.repeat.clamp(0.0, 1.0);
-        let repeat_len = (60.0 / bpm.clamp(40.0, 240.0) * 0.5 * self.sample_rate).round() as usize;
-        if repeat > 0.001 && !self.repeat_was_active {
+        // 4. Stereo Beat Repeat / Stutter (tempo-synced selectable division + seam de-click)
+        let repeat_target = params.repeat.clamp(0.0, 1.0);
+        let rep_cap = self.repeat_buf_l.len().max(1);
+        let beat_mult = params.stutter_div.beat_multiplier();
+        let repeat_len = ((60.0 / bpm.clamp(40.0, 240.0) * beat_mult * self.sample_rate).round()
+            as usize)
+            .clamp(32, rep_cap.saturating_sub(256).max(32));
+        let repeat_active = repeat_target > 0.001;
+        if repeat_active && !self.repeat_was_active {
             self.repeat_anchor = self.repeat_pos;
             self.repeat_phase = 0;
         }
-        let repeat_idx = (self.repeat_anchor + self.repeat_buf_l.len()
-            - repeat_len.min(self.repeat_buf_l.len() - 1)
-            + self.repeat_phase)
-            % self.repeat_buf_l.len();
-        let rep_l = self.repeat_buf_l[repeat_idx];
-        let rep_r = self.repeat_buf_r[repeat_idx];
-        self.repeat_buf_l[self.repeat_pos] = xl;
-        self.repeat_buf_r[self.repeat_pos] = xr;
-        self.repeat_pos = (self.repeat_pos + 1) % self.repeat_buf_l.len();
-        if repeat > 0.001 {
-            self.repeat_phase = (self.repeat_phase + 1) % repeat_len.max(1);
-            xl = xl * (1.0 - repeat) + rep_l * repeat;
-            xr = xr * (1.0 - repeat) + rep_r * repeat;
+        let mix_slew = (1.0 / (0.003 * self.sample_rate)).clamp(0.0005, 0.25);
+        self.repeat_mix += mix_slew * (repeat_target - self.repeat_mix);
+
+        if self.repeat_mix > 0.0005 {
+            let phase = self.repeat_phase % repeat_len.max(1);
+            let repeat_idx = (self.repeat_anchor + rep_cap - repeat_len + phase) % rep_cap;
+            let mut rep_l = self.repeat_buf_l[repeat_idx];
+            let mut rep_r = self.repeat_buf_r[repeat_idx];
+            let fade_n = ((0.0022 * self.sample_rate) as usize).clamp(4, (repeat_len / 6).max(4));
+            if phase + fade_n >= repeat_len {
+                let k = phase + fade_n - repeat_len;
+                let t = (k + 1) as f32 / (fade_n + 1) as f32;
+                let pre_idx =
+                    (self.repeat_anchor + rep_cap * 2 - repeat_len - fade_n + k) % rep_cap;
+                rep_l = rep_l * (1.0 - t) + self.repeat_buf_l[pre_idx] * t;
+                rep_r = rep_r * (1.0 - t) + self.repeat_buf_r[pre_idx] * t;
+            }
+            if !repeat_active {
+                self.repeat_buf_l[self.repeat_pos] = xl;
+                self.repeat_buf_r[self.repeat_pos] = xr;
+                self.repeat_pos = (self.repeat_pos + 1) % rep_cap;
+            }
+            self.repeat_phase = (phase + 1) % repeat_len.max(1);
+            let m = self.repeat_mix;
+            xl = xl * (1.0 - m) + rep_l * m;
+            xr = xr * (1.0 - m) + rep_r * m;
         } else {
+            self.repeat_buf_l[self.repeat_pos] = xl;
+            self.repeat_buf_r[self.repeat_pos] = xr;
+            self.repeat_pos = (self.repeat_pos + 1) % rep_cap;
             self.repeat_phase = 0;
         }
-        self.repeat_was_active = repeat > 0.001;
+        self.repeat_was_active = repeat_active;
 
         // 5. Stereo Glitch (bitcrush + sample-rate hold)
         let glitch = params.glitch.clamp(0.0, 1.0);

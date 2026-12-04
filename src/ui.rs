@@ -4,22 +4,26 @@ use crate::{
         sampler::{load_audio_to_stereo_f32, BUILTIN_SAMPLE_NAMES},
         PHILHARMONIA_PERC_LABELS,
     },
-    engine::{export_stems, export_wav, AudioEngine, EngineTelemetry, LiveEvent},
+    engine::{export_stems, export_wav, AudioEngine, EngineTelemetry, FillKind, LiveEvent},
     mic::MicRecorder,
     midi::{export_project_midi, MidiManager, MidiMsg},
     model::{
         apply_extra_track_preset, apply_philharmonia_instrument, apply_vibe_to_project,
         apply_voice_preset, auto_arrange_project_song, build_auto_chord_pads,
         capture_party_song_to_project, detect_chord_from_notes, generate_auto_beat,
-        generate_extra_track_seq, generate_melodic_tracks, generate_philharmonia_track_seq,
-        load_pattern, load_project, note_name, root_name, save_pattern, save_project,
-        vibe_progressions, voice_preset_category, voice_preset_names, ArpMode, ArpRate,
-        AutoChordPad, ChordType,
-        ClockDiv, DelayDivision, DrumModel, DrumVoiceId, EgTarget, ExtraTrack, FilterEnvTrigger,
-        GlobalFilterMode, LfoMode, LfoTarget, LfoWave, LoopMode, MidiCcMapping, MidiCcTarget,
-        MonologueOscWave, MoogWave, Osc2ModMode, PartyMixMode, PartyPace, Project, SamplerMode,
-        SavedSample, Scale, SongSection, StepCount, SynthEngine, Tb303Wave, TrackFilterParams,
-        TrackId, Vibe, MAX_EXTRA_TRACKS, NOTE_NAMES, PROGRESSIONS,
+        generate_classic_drum_pattern, generate_combined_classic_drum_pattern,
+        generate_drum_machine_preset, generate_extra_track_seq, generate_melodic_tracks,
+        generate_philharmonia_track_seq,
+        inject_cr78_manual_fill, load_pattern, load_project, note_name, procedural_compose_fresh, procedural_mutate_now, procedural_reroll_band,
+        procedural_start, procedural_tick_bar, root_name, save_pattern, save_project,
+        vibe_progressions, voice_preset_category, voice_preset_names, Arp2600Params, ArpMode,
+        ArpRate, AutoChordPad, ChordType, ClassicDrumPattern, ClockDiv, Cr78PanelState,
+        DelayDivision, DrumModel, DrumVoiceId, EgTarget, ExtraTrack, FilterEnvTrigger,
+        GlobalFilterMode, HardwarePanelKind, LeslieSpeed, LfoMode, LfoTarget, LfoWave, LoopMode,
+        MidiCcMapping, MidiCcTarget, MonologueOscWave, MoogParams, MoogWave, OrganParams,
+        Osc2ModMode, PartyMixMode, PartyPace, ProceduralState, ProceduralStyle, Project,
+        SamplerMode, SavedSample, Scale, SongSection, StepCount, StutterDivision, SynthEngine,
+        Tb303Wave, TrackFilterParams, TrackId, Vibe, MAX_EXTRA_TRACKS, NOTE_NAMES, PROGRESSIONS,
     },
     settings::{
         restart_app, spawn_install_update, spawn_update_check, AppSettings, StudioTheme,
@@ -37,6 +41,7 @@ enum StudioTab {
     Sampler,
     ArrangeParty,
     SoundLab,
+    Rack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +132,17 @@ pub struct FunKeySynthApp {
     last_midi_cc: Option<(u8, f32)>,
     vibe_category: usize,
     last_seen_vibe: Vibe,
+    proc_state: ProceduralState,
+    proc_last_bar: Option<usize>,
+    proc_pre_snapshot: Option<Project>,
+    selected_classic_drum_pat: ClassicDrumPattern,
+    rack_browser_open: bool,
+    rack_hold_latch: bool,
+    rack_latched_notes: Vec<(RecordTarget, u8)>,
+    midi_lock_target: Option<RecordTarget>,
+    rack_perform_open: bool,
+    quantized_pat_swap: bool,
+    held_midi_notes: Vec<(u8, HeldNote)>,
 }
 
 fn key_pressed_no_repeat(i: &egui::InputState, key: Key) -> bool {
@@ -167,9 +183,32 @@ const PHIL_SECTIONS: [(&str, &[usize]); 6] = [
 
 fn ui_add_track_menu_contents(
     ui: &mut egui::Ui,
+    add_rack_panel: &mut Option<HardwarePanelKind>,
     add_extra_preset: &mut Option<usize>,
     add_phil_bank: &mut Option<u8>,
 ) {
+    ui.label(
+        RichText::new("HARDWARE RACK SYNTHS")
+            .strong()
+            .size(11.0)
+            .color(Color32::from_rgb(238, 152, 72)),
+    );
+    for &panel in &HardwarePanelKind::LOADABLE {
+        let [r, g, b] = panel.accent_rgb();
+        if ui
+            .button(
+                RichText::new(format!("+ {}", panel.name()))
+                    .strong()
+                    .color(Color32::from_rgb(r, g, b)),
+            )
+            .on_hover_text(panel.tagline())
+            .clicked()
+        {
+            *add_rack_panel = Some(panel);
+            ui.close_menu();
+        }
+    }
+    ui.separator();
     let bank_names = SynthEngine::PhilharmoniaD50.bank_names();
     ui.menu_button(
         RichText::new("🎻 Philharmonia Orchestra")
@@ -299,6 +338,17 @@ impl FunKeySynthApp {
             last_midi_cc: None,
             vibe_category: 0,
             last_seen_vibe: Vibe::DeepHouse,
+            proc_state: ProceduralState::default(),
+            proc_last_bar: None,
+            proc_pre_snapshot: None,
+            selected_classic_drum_pat: ClassicDrumPattern::Cr78BossaNova,
+            rack_browser_open: false,
+            rack_hold_latch: false,
+            rack_latched_notes: Vec::new(),
+            midi_lock_target: None,
+            rack_perform_open: true,
+            quantized_pat_swap: true,
+            held_midi_notes: Vec::new(),
         }
     }
 
@@ -516,6 +566,78 @@ impl FunKeySynthApp {
             RecordTarget::Core(TrackId::Sampler)
         } else {
             self.active_target(p)
+        }
+    }
+
+    fn target_exists(&self, p: &Project, target: RecordTarget) -> bool {
+        match target {
+            RecordTarget::Core(_) => true,
+            RecordTarget::Extra(ei) => ei < p.extra_tracks.len(),
+        }
+    }
+
+    fn resolved_midi_target(&self, p: &Project) -> RecordTarget {
+        if let Some(t) = self.midi_lock_target {
+            if self.target_exists(p, t) {
+                return t;
+            }
+        }
+        self.effective_play_target(p)
+    }
+
+    fn target_short_label(p: &Project, target: RecordTarget) -> String {
+        match target {
+            RecordTarget::Core(TrackId::Drums) => "Drums".to_string(),
+            RecordTarget::Core(TrackId::Moog) => "Bass (Moog)".to_string(),
+            RecordTarget::Core(TrackId::MoogPad) => "Chords (Pad)".to_string(),
+            RecordTarget::Core(TrackId::Monologue) => "Lead (Mono)".to_string(),
+            RecordTarget::Core(TrackId::Tb303) => "303 Acid".to_string(),
+            RecordTarget::Core(TrackId::Sampler) => "Sampler".to_string(),
+            RecordTarget::Core(TrackId::MidiOut) => "MIDI Out".to_string(),
+            RecordTarget::Extra(ei) => {
+                if let Some(tr) = p.extra_tracks.get(ei) {
+                    let short: String = tr.name.chars().take(12).collect();
+                    format!("T{}: {short}", 7 + ei)
+                } else {
+                    format!("Track {}", 7 + ei)
+                }
+            }
+        }
+    }
+
+    fn copy_target_page_to_rest(&self, p: &mut Project, target: RecordTarget, cur_sc: StepCount) -> StepCount {
+        match target {
+            RecordTarget::Core(TrackId::Drums) => p.current_pattern_mut().drums.copy_page_to_rest(self.bar_page),
+            RecordTarget::Core(TrackId::Sampler) => p.current_pattern_mut().copy_sampler_page_to_rest(self.bar_page),
+            RecordTarget::Core(tr) => p
+                .current_pattern_mut()
+                .melodic_mut(tr)
+                .map(|s| s.copy_page_to_rest(self.bar_page))
+                .unwrap_or(cur_sc),
+            RecordTarget::Extra(ei) => p
+                .current_pattern_mut()
+                .extra_seqs
+                .get_mut(ei)
+                .map(|s| s.copy_page_to_rest(self.bar_page))
+                .unwrap_or(cur_sc),
+        }
+    }
+
+    fn copy_target_page_to_next(&self, p: &mut Project, target: RecordTarget) -> usize {
+        match target {
+            RecordTarget::Core(TrackId::Drums) => p.current_pattern_mut().drums.copy_page_to_next(self.bar_page),
+            RecordTarget::Core(TrackId::Sampler) => p.current_pattern_mut().copy_sampler_page_to_next(self.bar_page),
+            RecordTarget::Core(tr) => p
+                .current_pattern_mut()
+                .melodic_mut(tr)
+                .map(|s| s.copy_page_to_next(self.bar_page))
+                .unwrap_or(0),
+            RecordTarget::Extra(ei) => p
+                .current_pattern_mut()
+                .extra_seqs
+                .get_mut(ei)
+                .map(|s| s.copy_page_to_next(self.bar_page))
+                .unwrap_or(0),
         }
     }
 
@@ -1229,7 +1351,14 @@ impl FunKeySynthApp {
         for msg in msgs {
             match msg {
                 MidiMsg::NoteOn { note, velocity } => {
-                    let held = if self.tab == StudioTab::Sampler && (36..44).contains(&note) {
+                    let locked = self
+                        .midi_lock_target
+                        .filter(|&t| self.target_exists(p, t));
+                    let held = if let Some(target) = locked {
+                        self.play_and_record_note_down(
+                            ctx, p, target, note, velocity, playing, cur_step,
+                        )
+                    } else if self.tab == StudioTab::Sampler && (36..44).contains(&note) {
                         let part = (note - 36) as usize;
                         self.trigger_sampler_pad_down(ctx, p, part, velocity, playing, cur_step)
                     } else if self.keyboard_mode == KeyboardMode::Chords {
@@ -1243,9 +1372,30 @@ impl FunKeySynthApp {
                         )
                     };
                     self.held_midi.push(held);
+                    self.held_midi_notes.push((note, held));
                 }
                 MidiMsg::NoteOff { note } => {
-                    let held = if self.tab == StudioTab::Sampler && (36..44).contains(&note) {
+                    let held = if let Some(pos) =
+                        self.held_midi_notes.iter().rposition(|&(n, _)| n == note)
+                    {
+                        self.held_midi_notes.remove(pos).1
+                    } else if self.midi_lock_target.is_some() {
+                        let target = self.resolved_midi_target(p);
+                        match target {
+                            RecordTarget::Core(TrackId::Drums) => {
+                                let lane = if (36..44).contains(&note) {
+                                    (note - 36) as usize
+                                } else {
+                                    (note as usize) % 8
+                                };
+                                HeldNote::Drum(lane)
+                            }
+                            RecordTarget::Core(TrackId::Sampler) => {
+                                HeldNote::SamplerPitched(self.volca_ui.selected_part.min(7), note)
+                            }
+                            _ => HeldNote::Melodic(target, note),
+                        }
+                    } else if self.tab == StudioTab::Sampler && (36..44).contains(&note) {
                         let part = (note - 36) as usize;
                         HeldNote::SamplerPad(part)
                     } else if self.keyboard_mode == KeyboardMode::Chords {
@@ -1366,70 +1516,100 @@ impl FunKeySynthApp {
             }
             MidiCcTarget::TrackVolume => {
                 let vol = (v * 1.35).clamp(0.0, 1.35);
-                if let Some(ei) = self.selected_extra {
-                    if let Some(et) = p.extra_tracks.get_mut(ei) {
-                        et.volume = vol;
+                match self.resolved_midi_target(p) {
+                    RecordTarget::Extra(ei) => {
+                        if let Some(et) = p.extra_tracks.get_mut(ei) {
+                            et.volume = vol;
+                        }
                     }
-                } else if self.selected_track == TrackId::MoogPad {
-                    p.mixer.moog_pad_volume = vol;
-                } else {
-                    p.mixer.channels[self.selected_track.index()].volume = vol;
+                    RecordTarget::Core(TrackId::MoogPad) => p.mixer.moog_pad_volume = vol,
+                    RecordTarget::Core(tr) => p.mixer.channels[tr.index()].volume = vol,
                 }
             }
             MidiCcTarget::TrackCutoff => {
                 let hz = 45.0 * (16_000.0_f32 / 45.0).powf(v);
-                if let Some(ei) = self.selected_extra {
-                    if let Some(et) = p.extra_tracks.get_mut(ei) {
-                        et.synth.cutoff = hz;
-                    }
-                } else {
-                    match self.selected_track {
-                        TrackId::Moog => p.moog.cutoff = hz,
-                        TrackId::MoogPad => p.moog_pad.cutoff = hz,
-                        TrackId::Monologue => p.monologue.cutoff = hz,
-                        TrackId::Tb303 => p.tb303.cutoff = hz.clamp(80.0, 6000.0),
-                        TrackId::Sampler => {
-                            p.sampler.filter_enabled = true;
-                            p.sampler.cutoff = hz.clamp(150.0, 18_000.0);
+                match self.resolved_midi_target(p) {
+                    RecordTarget::Extra(ei) => {
+                        if let Some(et) = p.extra_tracks.get_mut(ei) {
+                            et.synth.cutoff = hz;
                         }
-                        TrackId::Drums | TrackId::MidiOut => {}
                     }
+                    RecordTarget::Core(TrackId::Moog) => p.moog.cutoff = hz,
+                    RecordTarget::Core(TrackId::MoogPad) => p.moog_pad.cutoff = hz,
+                    RecordTarget::Core(TrackId::Monologue) => p.monologue.cutoff = hz,
+                    RecordTarget::Core(TrackId::Tb303) => p.tb303.cutoff = hz.clamp(80.0, 6000.0),
+                    RecordTarget::Core(TrackId::Sampler) => {
+                        p.sampler.filter_enabled = true;
+                        p.sampler.cutoff = hz.clamp(150.0, 18_000.0);
+                    }
+                    RecordTarget::Core(TrackId::Drums | TrackId::MidiOut) => {}
                 }
             }
             MidiCcTarget::TrackResonance => {
                 let r = (v * 0.94).clamp(0.0, 0.94);
-                if let Some(ei) = self.selected_extra {
-                    if let Some(et) = p.extra_tracks.get_mut(ei) {
-                        et.synth.resonance = r;
-                    }
-                } else {
-                    match self.selected_track {
-                        TrackId::Moog => p.moog.resonance = r,
-                        TrackId::MoogPad => p.moog_pad.resonance = r,
-                        TrackId::Monologue => p.monologue.resonance = r,
-                        TrackId::Tb303 => p.tb303.resonance = r,
-                        TrackId::Sampler => {
-                            p.sampler.filter_enabled = true;
-                            p.sampler.resonance = r.min(0.88);
+                match self.resolved_midi_target(p) {
+                    RecordTarget::Extra(ei) => {
+                        if let Some(et) = p.extra_tracks.get_mut(ei) {
+                            et.synth.resonance = r;
                         }
-                        TrackId::Drums | TrackId::MidiOut => {}
                     }
+                    RecordTarget::Core(TrackId::Moog) => p.moog.resonance = r,
+                    RecordTarget::Core(TrackId::MoogPad) => p.moog_pad.resonance = r,
+                    RecordTarget::Core(TrackId::Monologue) => p.monologue.resonance = r,
+                    RecordTarget::Core(TrackId::Tb303) => p.tb303.resonance = r,
+                    RecordTarget::Core(TrackId::Sampler) => {
+                        p.sampler.filter_enabled = true;
+                        p.sampler.resonance = r.min(0.88);
+                    }
+                    RecordTarget::Core(TrackId::Drums | TrackId::MidiOut) => {}
                 }
             }
             MidiCcTarget::TrackDrive => {
-                if let Some(ei) = self.selected_extra {
-                    if let Some(et) = p.extra_tracks.get_mut(ei) {
-                        et.synth.drive = v;
+                match self.resolved_midi_target(p) {
+                    RecordTarget::Extra(ei) => {
+                        if let Some(et) = p.extra_tracks.get_mut(ei) {
+                            et.synth.drive = v;
+                        }
                     }
+                    RecordTarget::Core(TrackId::Moog) => p.moog.drive = v,
+                    RecordTarget::Core(TrackId::MoogPad) => p.moog_pad.drive = v,
+                    RecordTarget::Core(TrackId::Monologue) => p.monologue.drive = v,
+                    RecordTarget::Core(TrackId::Tb303) => p.tb303.overdrive = v,
+                    RecordTarget::Core(TrackId::Sampler) => p.sampler.bit_crush = v * 0.85,
+                    RecordTarget::Core(TrackId::Drums | TrackId::MidiOut) => {}
+                }
+            }
+            MidiCcTarget::TrackLeslieMix => {
+                match self.resolved_midi_target(p) {
+                    RecordTarget::Extra(ei) => {
+                        if let Some(et) = p.extra_tracks.get_mut(ei) {
+                            et.synth.leslie_mix = v;
+                        }
+                    }
+                    RecordTarget::Core(TrackId::Moog) => p.moog.leslie_mix = v,
+                    RecordTarget::Core(TrackId::MoogPad) => p.moog_pad.leslie_mix = v,
+                    RecordTarget::Core(TrackId::Monologue) => p.monologue.leslie_mix = v,
+                    _ => {}
+                }
+            }
+            MidiCcTarget::TrackLeslieSpeed => {
+                let sp = if v < 0.25 {
+                    LeslieSpeed::Brake
+                } else if v < 0.65 {
+                    LeslieSpeed::Slow
                 } else {
-                    match self.selected_track {
-                        TrackId::Moog => p.moog.drive = v,
-                        TrackId::MoogPad => p.moog_pad.drive = v,
-                        TrackId::Monologue => p.monologue.drive = v,
-                        TrackId::Tb303 => p.tb303.overdrive = v,
-                        TrackId::Sampler => p.sampler.bit_crush = v * 0.85,
-                        TrackId::Drums | TrackId::MidiOut => {}
+                    LeslieSpeed::Fast
+                };
+                match self.resolved_midi_target(p) {
+                    RecordTarget::Extra(ei) => {
+                        if let Some(et) = p.extra_tracks.get_mut(ei) {
+                            et.synth.leslie_speed = sp;
+                        }
                     }
+                    RecordTarget::Core(TrackId::Moog) => p.moog.leslie_speed = sp,
+                    RecordTarget::Core(TrackId::MoogPad) => p.moog_pad.leslie_speed = sp,
+                    RecordTarget::Core(TrackId::Monologue) => p.monologue.leslie_speed = sp,
+                    _ => {}
                 }
             }
             MidiCcTarget::IsoBass => {
@@ -1805,6 +1985,7 @@ impl FunKeySynthApp {
             (StudioTab::Sampler, "SAMPLER"),
             (StudioTab::ArrangeParty, "ARRANGE & PARTY"),
             (StudioTab::SoundLab, "SOUND LAB"),
+            (StudioTab::Rack, "RACK"),
         ] {
             let active = self.tab == tab;
             let btn = egui::Button::new(
@@ -2082,6 +2263,28 @@ impl FunKeySynthApp {
                                 }
                             }
                             ui.separator();
+                            let ch_now = self.midi.channel_filter.load(Ordering::Relaxed);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("MIDI Ch:").size(11.0));
+                                let ch_lbl = if ch_now == 0 {
+                                    "Omni (All)".to_string()
+                                } else {
+                                    format!("Ch {ch_now}")
+                                };
+                                egui::ComboBox::from_id_salt("midi_ch_filter_combo")
+                                    .width(88.0)
+                                    .selected_text(ch_lbl)
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_label(ch_now == 0, "Omni (All)").clicked() {
+                                            self.midi.channel_filter.store(0, Ordering::Relaxed);
+                                        }
+                                        for c in 1..=16u8 {
+                                            if ui.selectable_label(ch_now == c, format!("Channel {c}")).clicked() {
+                                                self.midi.channel_filter.store(c, Ordering::Relaxed);
+                                            }
+                                        }
+                                    });
+                            });
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Pitch Bend:").size(11.0));
                                 let mut pb = proj.midi.pitch_bend_range.clamp(1, 12);
@@ -2144,6 +2347,9 @@ impl FunKeySynthApp {
             Ok(g) => g.clone(),
             Err(_) => return,
         };
+        if let Some(swapped) = self.engine.take_swapped_pattern() {
+            proj.active_pattern = swapped.min(proj.patterns.len().saturating_sub(1));
+        }
         self.undo_action_this_frame = false;
         if !ctx.wants_keyboard_input() {
             let do_undo = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Z));
@@ -2156,6 +2362,15 @@ impl FunKeySynthApp {
             } else if do_redo {
                 self.perform_redo(ctx, &mut proj);
             }
+        }
+        if proj.procedural_mode && playing {
+            let cur_bar = cur_step / 16;
+            if self.proc_last_bar != Some(cur_bar) {
+                self.proc_last_bar = Some(cur_bar);
+                procedural_tick_bar(&mut proj, &mut self.proc_state, cur_bar);
+            }
+        } else {
+            self.proc_last_bar = None;
         }
         let frame_start_proj = proj.clone();
         let pads = build_auto_chord_pads(proj.root_note, proj.scale);
@@ -2187,7 +2402,7 @@ impl FunKeySynthApp {
             )
             .show(ctx, |ui| {
                 // Row 1: Brand + Primary Navigation Tabs (Left) & MIDI / Save / Load / Export / Prefs (Right)
-                if ui.available_width() >= 1240.0 {
+                if ui.available_width() >= 1320.0 {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         self.ui_top_brand_tabs(ui, accent);
@@ -2327,9 +2542,11 @@ impl FunKeySynthApp {
                         Color32::from_rgb(244, 92, 186),
                         "Party DJ Mode: continuously generates, plays, and mixes into new songs in your chosen Vibe!",
                     ) && proj.party_mode
-                        && !playing
                     {
-                        self.engine.playing.store(true, Ordering::Relaxed);
+                        proj.procedural_mode = false;
+                        if !playing {
+                            self.engine.playing.store(true, Ordering::Relaxed);
+                        }
                     }
                     if proj.party_mode {
                         if ui
@@ -2339,6 +2556,7 @@ impl FunKeySynthApp {
                         {
                             proj.party_seed = self.next_seed();
                             proj.party_mode = true;
+                            proj.procedural_mode = false;
                             self.engine.send_live(LiveEvent::NextPartySong);
                             self.engine.playing.store(true, Ordering::Relaxed);
                         }
@@ -2350,9 +2568,47 @@ impl FunKeySynthApp {
                             self.engine.send_live(LiveEvent::ReloadPartyRig);
                         }
                     }
+                    if toggle_pill(
+                        ui,
+                        if proj.procedural_mode { "PROC PLAY ON" } else { "PROC PLAY" },
+                        &mut proj.procedural_mode,
+                        Color32::from_rgb(76, 232, 168),
+                        "Procedural Play: a quirky autonomous AI jams on your tracks, swaps instruments, and mutates grooves live!",
+                    ) && proj.procedural_mode
+                    {
+                        proj.party_mode = false;
+                        proj.auto_beat_mode = false;
+                        if self.proc_pre_snapshot.is_none() {
+                            self.proc_pre_snapshot = Some(proj.clone());
+                        }
+                        procedural_start(&mut proj, &mut self.proc_state);
+                        self.proc_last_bar = None;
+                        if !playing {
+                            self.engine.playing.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    if proj.procedural_mode {
+                        if ui
+                            .button("Mutate")
+                            .on_hover_text("Let the Procedural AI tweak tracks right now")
+                            .clicked()
+                        {
+                            procedural_mutate_now(&mut proj, &mut self.proc_state);
+                        }
+                        if ui
+                            .button("New Band")
+                            .on_hover_text("AI picks a fresh set of instruments for unlocked tracks")
+                            .clicked()
+                        {
+                            procedural_reroll_band(&mut proj, &mut self.proc_state);
+                        }
+                    }
 
                     // Live Chord Readout Badge
-                    let chord_text = if telemetry.active_chord.is_empty() {
+                    let chord_text = if proj.procedural_mode {
+                        let short: String = self.proc_state.last_short_action.chars().take(42).collect();
+                        format!("AI • {short}")
+                    } else if telemetry.active_chord.is_empty() {
                         "Ready".to_string()
                     } else if !telemetry.party_song_title.is_empty() {
                         let bpm_disp = if telemetry.party_bpm >= 40.0 {
@@ -2392,14 +2648,16 @@ impl FunKeySynthApp {
             });
 
         // ==================== BOTTOM DOCK: CHROMATIC KEYBOARD / DRUM PADS / CHORDS ====================
-        egui::TopBottomPanel::bottom("playable_pads_dock")
-            .frame(
-                egui::Frame::none()
-                    .fill(theme.bar_bg())
-                    .inner_margin(egui::Margin::symmetric(14.0, 8.0))
-                    .stroke(Stroke::new(1.0_f32, theme.border())),
-            )
-            .show(ctx, |ui| {
+        // Hidden on the Rack tab since each hardware synth renders its own integrated keyboard/pad apron.
+        if self.tab != StudioTab::Rack {
+            egui::TopBottomPanel::bottom("playable_pads_dock")
+                .frame(
+                    egui::Frame::none()
+                        .fill(theme.bar_bg())
+                        .inner_margin(egui::Margin::symmetric(14.0, 8.0))
+                        .stroke(Stroke::new(1.0_f32, theme.border())),
+                )
+                .show(ctx, |ui| {
                 let play_target = self.effective_play_target(&proj);
                 let is_armed_here = self.armed_record == Some(play_target);
                 let rec_col = Color32::from_rgb(228, 54, 70);
@@ -2948,6 +3206,7 @@ impl FunKeySynthApp {
                     });
                 });
             });
+        }
 
         // ==================== MAIN CENTRAL VIEW ====================
         egui::CentralPanel::default()
@@ -3004,6 +3263,9 @@ impl FunKeySynthApp {
                     }
                     StudioTab::SoundLab => {
                         self.ui_sound_lab(ui, ctx, &mut proj, &telemetry, accent, theme)
+                    }
+                    StudioTab::Rack => {
+                        self.ui_rack_tab(ui, ctx, &mut proj, &telemetry, playing, cur_step, accent, theme)
                     }
                 });
             });
@@ -3382,6 +3644,68 @@ impl FunKeySynthApp {
 
         ui.add_space(8.0);
 
+        if proj.procedural_mode {
+            card_frame(ui, theme, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    ui.label(
+                        RichText::new("PROC PLAY")
+                            .strong()
+                            .size(12.0)
+                            .color(Color32::from_rgb(76, 232, 168)),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut proj.procedural.chaos, 0.0..=1.0)
+                            .max_decimals(2)
+                            .text("Chaos"),
+                    );
+                    egui::ComboBox::from_id_salt("studio_proc_style")
+                        .width(150.0)
+                        .selected_text(proj.procedural.style.name())
+                        .show_ui(ui, |ui| {
+                            for &st in &ProceduralStyle::ALL {
+                                ui.selectable_value(&mut proj.procedural.style, st, st.name());
+                            }
+                        });
+                    if ui.small_button("Mutate").clicked() {
+                        procedural_mutate_now(proj, &mut self.proc_state);
+                    }
+                    if ui.small_button("New Band").clicked() {
+                        procedural_reroll_band(proj, &mut self.proc_state);
+                    }
+                    if ui.small_button("Fresh").clicked() {
+                        procedural_compose_fresh(proj, &mut self.proc_state);
+                    }
+                    if let Some(snap) = &self.proc_pre_snapshot {
+                        if ui.small_button("Revert").on_hover_text("Restore your tracks from before Procedural Play started").clicked() {
+                            *proj = snap.clone();
+                            proj.procedural_mode = false;
+                            self.set_toast(ctx, "Restored pre-AI project snapshot");
+                        }
+                    }
+                });
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
+                    ui.label(RichText::new("Locks:").size(11.0).weak());
+                    for &tr in &TrackId::STUDIO_TRACKS {
+                        if let Some(si) = tr.studio_index() {
+                            let locked = &mut proj.procedural.track_locks[si];
+                            let lbl = format!("{}{}", if *locked { "🔒 " } else { "" }, tr.short_name());
+                            ui.toggle_value(locked, lbl);
+                        }
+                    }
+                    ui.separator();
+                    ui.label(
+                        RichText::new(&self.proc_state.last_short_action)
+                            .size(11.5)
+                            .color(Color32::from_rgb(168, 236, 200)),
+                    );
+                });
+            });
+            ui.add_space(8.0);
+        }
+
         // 2. TRACK RACK (LEFT ~38%) + STEP SEQUENCER (RIGHT ~62%), stacked cleanly below 960px
         let total_w = ui.available_width();
         if total_w >= 960.0 {
@@ -3438,6 +3762,7 @@ impl FunKeySynthApp {
         card_frame(ui, theme, |ui| {
             let active_core = proj.active_tracks.iter().filter(|&&a| a).count();
             let total_tracks = active_core + proj.extra_tracks.len();
+            let mut add_rack_panel: Option<HardwarePanelKind> = None;
             let mut add_extra_preset: Option<usize> = None;
             let mut add_phil_bank: Option<u8> = None;
             let mut add_core = false;
@@ -3473,6 +3798,7 @@ impl FunKeySynthApp {
                                 |ui| {
                                     ui_add_track_menu_contents(
                                         ui,
+                                        &mut add_rack_panel,
                                         &mut add_extra_preset,
                                         &mut add_phil_bank,
                                     );
@@ -3509,6 +3835,7 @@ impl FunKeySynthApp {
                             |ui| {
                                 ui_add_track_menu_contents(
                                     ui,
+                                    &mut add_rack_panel,
                                     &mut add_extra_preset,
                                     &mut add_phil_bank,
                                 );
@@ -3525,6 +3852,10 @@ impl FunKeySynthApp {
                         *mute = false;
                     }
                 }
+            }
+            if let Some(panel) = add_rack_panel {
+                self.load_rack_instrument(ctx, proj, panel);
+                self.tab = StudioTab::Rack;
             }
             if let Some(pi) = add_extra_preset {
                 let presets = voice_preset_names(TrackId::MoogPad);
@@ -3687,6 +4018,12 @@ impl FunKeySynthApp {
                                     };
                                     ui.close_menu();
                                 }
+                                if ui.button("Open Hardware Panel (Rack)").clicked() {
+                                    self.selected_track = track;
+                                    self.selected_extra = None;
+                                    self.tab = StudioTab::Rack;
+                                    ui.close_menu();
+                                }
                                 {
                                     let (_, mute, solo) = track_mixer_mut(proj, track);
                                     if ui.button(if *mute { "Unmute Track" } else { "M Mute Track" }).clicked() {
@@ -3705,16 +4042,43 @@ impl FunKeySynthApp {
                                         ui.add(egui::Slider::new(&mut proj.moog.cutoff, 60.0..=16_000.0).logarithmic(true).text("Cutoff"));
                                         ui.add(egui::Slider::new(&mut proj.moog.resonance, 0.0..=0.92).text("Res"));
                                         ui.add(egui::Slider::new(&mut proj.moog.drive, 0.0..=1.0).text("Drive"));
+                                        if proj.moog.engine == SynthEngine::HammondOrgan || proj.moog.leslie_mix > 0.01 {
+                                            if ui.small_button(format!("Leslie: {}", proj.moog.leslie_speed.short_name())).clicked() {
+                                                proj.moog.leslie_speed = match proj.moog.leslie_speed {
+                                                    LeslieSpeed::Slow => LeslieSpeed::Fast,
+                                                    LeslieSpeed::Fast => LeslieSpeed::Brake,
+                                                    LeslieSpeed::Brake => LeslieSpeed::Slow,
+                                                };
+                                            }
+                                        }
                                     }
                                     TrackId::MoogPad => {
                                         ui.add(egui::Slider::new(&mut proj.moog_pad.cutoff, 60.0..=16_000.0).logarithmic(true).text("Cutoff"));
                                         ui.add(egui::Slider::new(&mut proj.moog_pad.resonance, 0.0..=0.92).text("Res"));
                                         ui.add(egui::Slider::new(&mut proj.moog_pad.amp_release, 0.05..=2.5).text("Release"));
+                                        if proj.moog_pad.engine == SynthEngine::HammondOrgan || proj.moog_pad.leslie_mix > 0.01 {
+                                            if ui.small_button(format!("Leslie: {}", proj.moog_pad.leslie_speed.short_name())).clicked() {
+                                                proj.moog_pad.leslie_speed = match proj.moog_pad.leslie_speed {
+                                                    LeslieSpeed::Slow => LeslieSpeed::Fast,
+                                                    LeslieSpeed::Fast => LeslieSpeed::Brake,
+                                                    LeslieSpeed::Brake => LeslieSpeed::Slow,
+                                                };
+                                            }
+                                        }
                                     }
                                     TrackId::Monologue => {
                                         ui.add(egui::Slider::new(&mut proj.monologue.cutoff, 60.0..=16_000.0).logarithmic(true).text("Cutoff"));
                                         ui.add(egui::Slider::new(&mut proj.monologue.resonance, 0.0..=0.92).text("Res"));
                                         ui.add(egui::Slider::new(&mut proj.monologue.eg_decay, 0.02..=2.0).text("Decay"));
+                                        if proj.monologue.engine == SynthEngine::HammondOrgan || proj.monologue.leslie_mix > 0.01 {
+                                            if ui.small_button(format!("Leslie: {}", proj.monologue.leslie_speed.short_name())).clicked() {
+                                                proj.monologue.leslie_speed = match proj.monologue.leslie_speed {
+                                                    LeslieSpeed::Slow => LeslieSpeed::Fast,
+                                                    LeslieSpeed::Fast => LeslieSpeed::Brake,
+                                                    LeslieSpeed::Brake => LeslieSpeed::Slow,
+                                                };
+                                            }
+                                        }
                                     }
                                     TrackId::Tb303 => {
                                         ui.add(egui::Slider::new(&mut proj.tb303.cutoff, 80.0..=6000.0).logarithmic(true).text("Cutoff"));
@@ -3739,8 +4103,32 @@ impl FunKeySynthApp {
                                             if ui.small_button("Linn").clicked() {
                                                 proj.drums.set_all_model(DrumModel::Linn80s);
                                             }
+                                            if ui.small_button("CR-78").clicked() {
+                                                proj.drums.set_all_model(DrumModel::Cr78);
+                                            }
+                                            if ui.small_button("Hammond").clicked() {
+                                                proj.drums.set_all_model(DrumModel::HammondDrums);
+                                            }
                                             if ui.small_button("Hybrid").clicked() {
                                                 proj.drums.set_hybrid();
+                                            }
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            egui::ComboBox::from_id_salt("studio_classic_drum_pat")
+                                                .width(138.0)
+                                                .selected_text(self.selected_classic_drum_pat.name())
+                                                .show_ui(ui, |ui| {
+                                                    for &cp in &ClassicDrumPattern::ALL {
+                                                        ui.selectable_value(&mut self.selected_classic_drum_pat, cp, cp.name());
+                                                    }
+                                                });
+                                            if ui.small_button("Load Rhythm").clicked() {
+                                                let pat = self.selected_classic_drum_pat;
+                                                let seed = self.next_seed();
+                                                proj.current_pattern_mut().drums = generate_classic_drum_pattern(pat, seed);
+                                                proj.drums.set_all_model(pat.recommended_model());
+                                                proj.auto_beat_mode = false;
+                                                self.set_toast(ctx, format!("Loaded {} pattern", pat.name()));
                                             }
                                         });
                                     }
@@ -3988,17 +4376,18 @@ impl FunKeySynthApp {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             let is_muted_now = proj.extra_tracks[ei].mute;
+                            let short_name: String = proj.extra_tracks[ei].name.chars().take(11).collect();
                             let lbl = if is_muted_now {
-                                format!("M {}", proj.extra_tracks[ei].name)
+                                format!("M {short_name}")
                             } else {
-                                proj.extra_tracks[ei].name.clone()
+                                short_name
                             };
                             let sel_btn = egui::Button::new(
                                 RichText::new(lbl)
                                     .strong()
-                                    .size(11.5)
+                                    .size(11.0)
                                     .color(if is_muted_now {
                                         Color32::from_rgb(120, 128, 148)
                                     } else if selected {
@@ -4008,22 +4397,68 @@ impl FunKeySynthApp {
                                     }),
                             )
                             .fill(Color32::TRANSPARENT)
-                            .min_size(Vec2::new(78.0, 22.0));
+                            .min_size(Vec2::new(70.0, 22.0));
                             let resp = ui
                                 .add(sel_btn)
-                                .on_hover_text("Click: edit steps  •  Double-click: open in Sound Lab");
+                                .on_hover_text("Click: edit steps • Double-click: open Rack/Lab • Right-click: options");
                             if resp.clicked() {
                                 self.selected_extra = Some(ei);
                             }
+                            let has_hw_panel = proj.extra_tracks[ei].panel != HardwarePanelKind::Auto;
                             if resp.double_clicked() {
                                 self.selected_extra = Some(ei);
-                                self.tab = StudioTab::SoundLab;
+                                self.tab = if has_hw_panel {
+                                    StudioTab::Rack
+                                } else {
+                                    StudioTab::SoundLab
+                                };
+                            }
+                            let ctx_resp = resp.clone();
+                            ctx_resp.context_menu(|ui| {
+                                if ui.button("Open Hardware Panel (Rack)").clicked() {
+                                    self.selected_extra = Some(ei);
+                                    self.tab = StudioTab::Rack;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Open in Sound Lab").clicked() {
+                                    self.selected_extra = Some(ei);
+                                    self.tab = StudioTab::SoundLab;
+                                    ui.close_menu();
+                                }
+                                let solo_now = proj.extra_tracks[ei].solo;
+                                if ui.button(if solo_now { "Unsolo Track" } else { "Solo Track" }).clicked() {
+                                    proj.extra_tracks[ei].solo = !solo_now;
+                                    if proj.extra_tracks[ei].solo {
+                                        proj.extra_tracks[ei].mute = false;
+                                    }
+                                    ui.close_menu();
+                                }
+                                if ui.button("Clear Loop Pattern").clicked() {
+                                    ex_clr = true;
+                                    ui.close_menu();
+                                }
+                            });
+
+                            let rk_btn = egui::Button::new(
+                                RichText::new("Rack")
+                                    .strong()
+                                    .size(10.0)
+                                    .color(Color32::from_rgb(16, 18, 22)),
+                            )
+                            .fill(tc.gamma_multiply(0.9));
+                            if ui
+                                .add(rk_btn)
+                                .on_hover_text("Open interactive hardware instrument in Rack")
+                                .clicked()
+                            {
+                                self.selected_extra = Some(ei);
+                                self.tab = StudioTab::Rack;
                             }
 
                             // Preset dropdown
                             let cur_p = proj.extra_tracks[ei].preset_idx % pad_presets.len();
                             egui::ComboBox::from_id_salt(("extra_vp", ei))
-                                .width(104.0)
+                                .width(84.0)
                                 .selected_text(pad_presets[cur_p])
                                 .show_ui(ui, |ui| {
                                     for (pi, &pname) in pad_presets.iter().enumerate() {
@@ -4046,7 +4481,9 @@ impl FunKeySynthApp {
                             );
                             ex_rec = rec;
                             ex_rnd = r;
-                            ex_clr = c;
+                            if c {
+                                ex_clr = true;
+                            }
                             ex_rm = rm;
                         });
                     });
@@ -4078,26 +4515,7 @@ impl FunKeySynthApp {
                 ui.add_space(4.0);
             }
             if let Some(rm_e) = remove_extra_idx {
-                proj.extra_tracks.remove(rm_e);
-                for pat in &mut proj.patterns {
-                    if rm_e < pat.extra_seqs.len() {
-                        pat.extra_seqs.remove(rm_e);
-                    }
-                }
-                if self.selected_extra == Some(rm_e) {
-                    self.selected_extra = None;
-                } else if let Some(cur) = self.selected_extra {
-                    if cur > rm_e {
-                        self.selected_extra = Some(cur - 1);
-                    }
-                }
-                if self.armed_record == Some(RecordTarget::Extra(rm_e)) {
-                    self.armed_record = None;
-                } else if let Some(RecordTarget::Extra(cur)) = self.armed_record {
-                    if cur > rm_e {
-                        self.armed_record = Some(RecordTarget::Extra(cur - 1));
-                    }
-                }
+                self.remove_extra_track(proj, rm_e);
             }
 
             // Quick "+ Add Track" bar for any tracks currently subtracted from the mix
@@ -4319,25 +4737,7 @@ impl FunKeySynthApp {
                     .on_hover_text("Copy this 16-step Bar to the remaining bars of this track (expands 16 -> 64 automatically)")
                     .clicked()
                 {
-                    let new_sc = match active_target {
-                        RecordTarget::Core(TrackId::Drums) => {
-                            proj.current_pattern_mut().drums.copy_page_to_rest(self.bar_page)
-                        }
-                        RecordTarget::Core(TrackId::Sampler) => {
-                            proj.current_pattern_mut().copy_sampler_page_to_rest(self.bar_page)
-                        }
-                        RecordTarget::Core(tr) => proj
-                            .current_pattern_mut()
-                            .melodic_mut(tr)
-                            .map(|s| s.copy_page_to_rest(self.bar_page))
-                            .unwrap_or(cur_sc),
-                        RecordTarget::Extra(ei) => proj
-                            .current_pattern_mut()
-                            .extra_seqs
-                            .get_mut(ei)
-                            .map(|s| s.copy_page_to_rest(self.bar_page))
-                            .unwrap_or(cur_sc),
-                    };
+                    let new_sc = self.copy_target_page_to_rest(proj, active_target, cur_sc);
                     self.set_toast(
                         ctx,
                         format!(
@@ -4352,25 +4752,7 @@ impl FunKeySynthApp {
                     .on_hover_text("Copy this 16-step Bar to the next Bar (expands 16 -> 32) and jump there")
                     .clicked()
                 {
-                    let dst = match active_target {
-                        RecordTarget::Core(TrackId::Drums) => {
-                            proj.current_pattern_mut().drums.copy_page_to_next(self.bar_page)
-                        }
-                        RecordTarget::Core(TrackId::Sampler) => {
-                            proj.current_pattern_mut().copy_sampler_page_to_next(self.bar_page)
-                        }
-                        RecordTarget::Core(tr) => proj
-                            .current_pattern_mut()
-                            .melodic_mut(tr)
-                            .map(|s| s.copy_page_to_next(self.bar_page))
-                            .unwrap_or(0),
-                        RecordTarget::Extra(ei) => proj
-                            .current_pattern_mut()
-                            .extra_seqs
-                            .get_mut(ei)
-                            .map(|s| s.copy_page_to_next(self.bar_page))
-                            .unwrap_or(0),
-                    };
+                    let dst = self.copy_target_page_to_next(proj, active_target);
                     self.bar_page = dst;
                     self.follow_playhead = false;
                     self.set_toast(ctx, format!("Copied Bar -> Bar {}", dst + 1));
@@ -5283,6 +5665,318 @@ impl FunKeySynthApp {
         });
     }
 
+    fn ui_live_jam_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        proj: &mut Project,
+        tel: &EngineTelemetry,
+        playing: bool,
+        show_drop_cfg: bool,
+        id_pfx: &str,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+            ui.label(
+                RichText::new("DJ LIVE:")
+                    .strong()
+                    .size(11.5)
+                    .color(Color32::from_rgb(255, 168, 52)),
+            );
+            ui.separator();
+
+            let (drop_label, drop_fill, drop_tip) = match tel.drop_phase.as_str() {
+                "BUILD" => (
+                    format!("BUILD {:.0}%", tel.drop_progress * 100.0),
+                    Color32::from_rgb(245, 148, 36),
+                    "Drop macro building! Click again to cancel build.",
+                ),
+                "HOLD..." => (
+                    "HOLD...".to_string(),
+                    Color32::from_rgb(42, 198, 232),
+                    "Pre-drop tension cut! Massive impact incoming...",
+                ),
+                "DROP!" => (
+                    "DROP!".to_string(),
+                    Color32::from_rgb(235, 58, 138),
+                    "Drop impact active! Click to queue another drop.",
+                ),
+                _ => (
+                    "BASS DROP".to_string(),
+                    Color32::from_rgb(208, 66, 98),
+                    "Launches multi-stage Bass Drop Macro: builds, cuts, sweeps riser -> massive impact!",
+                ),
+            };
+            let drop_btn = egui::Button::new(RichText::new(drop_label).strong().size(11.0).color(Color32::WHITE))
+                .fill(drop_fill)
+                .min_size(Vec2::new(92.0, 26.0));
+            if ui.add(drop_btn).on_hover_text(drop_tip).clicked() {
+                self.engine.send_live(LiveEvent::TriggerBassDrop);
+            }
+
+            if show_drop_cfg {
+                let auto_lbl = match proj.drop_macro.auto_drop_bars {
+                    0 => "Off",
+                    8 => "8 Bars",
+                    16 => "16 Bars",
+                    _ => "32 Bars",
+                };
+                ui.label(RichText::new("Auto:").size(10.5).weak());
+                egui::ComboBox::from_id_salt(("auto_drop_combo", id_pfx))
+                    .width(64.0)
+                    .selected_text(auto_lbl)
+                    .show_ui(ui, |ui| {
+                        for &(bars, lbl) in &[(0u16, "Off"), (8, "8 Bars"), (16, "16 Bars"), (32, "32 Bars")] {
+                            ui.selectable_value(&mut proj.drop_macro.auto_drop_bars, bars, lbl);
+                        }
+                    });
+                toggle_pill(
+                    ui,
+                    "Drop Setup",
+                    &mut self.show_drop_setup,
+                    Color32::from_rgb(235, 118, 86),
+                    "Configure Drop Macro build length, instrument cuts, accelerating drums, riser sweep, gap & auto-drop",
+                );
+            }
+
+            let mut drum_cut = self.engine.drum_cut.load(Ordering::Relaxed);
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(if drum_cut { "DRUM CUT ON" } else { "DRUM CUT" })
+                            .strong()
+                            .size(10.5)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(if drum_cut { Color32::from_rgb(235, 92, 52) } else { Color32::from_rgb(44, 52, 74) })
+                    .min_size(Vec2::new(78.0, 26.0)),
+                )
+                .on_hover_text("Mute/unmute the drum kit live")
+                .clicked()
+            {
+                drum_cut = !drum_cut;
+                self.engine.drum_cut.store(drum_cut, Ordering::Relaxed);
+            }
+
+            let mut bass_cut = self.engine.bass_cut.load(Ordering::Relaxed);
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(if bass_cut { "BASS CUT ON" } else { "BASS CUT" })
+                            .strong()
+                            .size(10.5)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(if bass_cut { Color32::from_rgb(228, 72, 118) } else { Color32::from_rgb(44, 52, 74) })
+                    .min_size(Vec2::new(76.0, 26.0)),
+                )
+                .on_hover_text("Drop out Bass & 303 Acid tracks for DJ breakdown tension")
+                .clicked()
+            {
+                bass_cut = !bass_cut;
+                self.engine.bass_cut.store(bass_cut, Ordering::Relaxed);
+            }
+
+            let fill_active = tel.active_fill_steps > 0;
+            for &(kind, lbl, tip) in &[
+                (FillKind::Auto, "FILL", "Genre-aware turnaround fill (8 steps)"),
+                (FillKind::SnareRoll, "SNARE", "Accelerating 16th->32nd Snare Roll + downbeat crash"),
+                (FillKind::TomRun, "TOMS", "Descending Tom Run across 8 steps + snare pickup"),
+                (FillKind::HatStutter, "HATS", "Trap/Breakbeat hi-hat stutter roll + open hat bark"),
+                (FillKind::HalfBarBreak, "1/2 BRK", "Half-bar groove cutout + crisp pickup into downbeat crash"),
+                (FillKind::CrashImpact, "CRASH", "Immediate Crash Cymbal + sub punch impact"),
+            ] {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(lbl).strong().size(10.5).color(Color32::WHITE))
+                            .fill(if fill_active && kind != FillKind::CrashImpact {
+                                Color32::from_rgb(56, 138, 198)
+                            } else {
+                                Color32::from_rgb(42, 54, 78)
+                            })
+                            .min_size(Vec2::new(48.0, 26.0)),
+                    )
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.engine.send_live(LiveEvent::TriggerFillKind(kind));
+                }
+            }
+
+            let build_resp = ui.add(
+                egui::Button::new(RichText::new("HOLD SNARE").strong().size(10.5).color(Color32::WHITE))
+                    .fill(if self.engine.snare_build.load(Ordering::Relaxed) {
+                        Color32::from_rgb(245, 165, 36)
+                    } else {
+                        Color32::from_rgb(44, 52, 74)
+                    })
+                    .min_size(Vec2::new(82.0, 26.0)),
+            );
+            self.engine
+                .snare_build
+                .store(build_resp.is_pointer_button_down_on(), Ordering::Relaxed);
+
+            let stutter_resp = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("STUTTER {}", proj.fx.stutter_div.name()))
+                            .strong()
+                            .size(10.5)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(if self.stutter_held {
+                        Color32::from_rgb(138, 92, 246)
+                    } else {
+                        Color32::from_rgb(44, 52, 74)
+                    })
+                    .min_size(Vec2::new(88.0, 26.0)),
+                )
+                .on_hover_text(
+                    "Hold for tempo-synced beat-repeat stutter (click division pills beside it or right-click to change slice length)",
+                );
+            if stutter_resp.secondary_clicked() {
+                let cur_idx = StutterDivision::ALL
+                    .iter()
+                    .position(|&d| d == proj.fx.stutter_div)
+                    .unwrap_or(1);
+                proj.fx.stutter_div = StutterDivision::ALL[(cur_idx + 1) % StutterDivision::ALL.len()];
+            }
+            let st_down = stutter_resp.is_pointer_button_down_on();
+            if st_down != self.stutter_held {
+                self.stutter_held = st_down;
+                proj.fx.repeat = if st_down { 0.92 } else { 0.0 };
+            }
+
+            for &div in &StutterDivision::ALL {
+                let sel = proj.fx.stutter_div == div;
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(div.name())
+                                .strong()
+                                .size(9.5)
+                                .color(if sel { Color32::WHITE } else { Color32::from_rgb(186, 196, 218) }),
+                        )
+                        .fill(if sel {
+                            Color32::from_rgb(112, 74, 214)
+                        } else {
+                            Color32::from_rgb(32, 38, 54)
+                        })
+                        .min_size(Vec2::new(30.0, 24.0)),
+                    )
+                    .on_hover_text(format!("Set Stutter length to {}", div.name()))
+                    .clicked()
+                {
+                    proj.fx.stutter_div = div;
+                }
+            }
+
+            let wash_resp = ui.add(
+                egui::Button::new(RichText::new("HOLD WASH").strong().size(10.5).color(Color32::WHITE))
+                    .fill(if self.engine.live_wash.load(Ordering::Relaxed) {
+                        Color32::from_rgb(44, 186, 212)
+                    } else {
+                        Color32::from_rgb(44, 52, 74)
+                    })
+                    .min_size(Vec2::new(78.0, 26.0)),
+            )
+            .on_hover_text("Hold to sweep master HPF up into lush reverb & delay wash");
+            self.engine
+                .live_wash
+                .store(wash_resp.is_pointer_button_down_on(), Ordering::Relaxed);
+
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("TAPE START").strong().size(10.5).color(Color32::WHITE))
+                        .fill(if tel.tape_spinning_up {
+                            Color32::from_rgb(38, 198, 138)
+                        } else {
+                            Color32::from_rgb(44, 52, 74)
+                        })
+                        .min_size(Vec2::new(78.0, 26.0)),
+                )
+                .on_hover_text("Vinyl turntable motor spin-up from zero (starts playback if stopped, or fires a live spin-up on cue)")
+                .clicked()
+            {
+                if !playing {
+                    self.engine.playing.store(true, Ordering::Relaxed);
+                }
+                self.engine.send_live(LiveEvent::TriggerTapeStart);
+            }
+
+            let tape_resp = ui.add(
+                egui::Button::new(RichText::new("TAPE STOP").strong().size(10.5).color(Color32::WHITE))
+                    .fill(if self.engine.tape_stop.load(Ordering::Relaxed) {
+                        Color32::from_rgb(235, 76, 134)
+                    } else {
+                        Color32::from_rgb(44, 52, 74)
+                    })
+                    .min_size(Vec2::new(76.0, 26.0)),
+            )
+            .on_hover_text("Hold for classic vinyl turntable slow-down brake effect");
+            self.engine
+                .tape_stop
+                .store(tape_resp.is_pointer_button_down_on(), Ordering::Relaxed);
+
+            let scratch_resp = ui
+                .add(
+                    egui::Button::new(RichText::new("SCRATCH").strong().size(10.5).color(Color32::WHITE))
+                        .fill(if self.engine.scratch_live.load(Ordering::Relaxed) {
+                            Color32::from_rgb(245, 138, 42)
+                        } else {
+                            Color32::from_rgb(44, 52, 74)
+                        })
+                        .min_size(Vec2::new(68.0, 26.0)),
+                )
+                .on_hover_text("Hold for BPM-locked DJ vinyl platter scratch + transformer crossfader chirp");
+            self.engine
+                .scratch_live
+                .store(scratch_resp.is_pointer_button_down_on(), Ordering::Relaxed);
+
+            let rev_resp = ui
+                .add(
+                    egui::Button::new(RichText::new("REVERSE").strong().size(10.5).color(Color32::WHITE))
+                        .fill(if self.engine.reverse_live.load(Ordering::Relaxed) {
+                            Color32::from_rgb(64, 136, 252)
+                        } else {
+                            Color32::from_rgb(44, 52, 74)
+                        })
+                        .min_size(Vec2::new(68.0, 26.0)),
+                )
+                .on_hover_text("Hold to flip the live master audio buffer backward in real time");
+            self.engine
+                .reverse_live
+                .store(rev_resp.is_pointer_button_down_on(), Ordering::Relaxed);
+
+            let pat_count = proj.patterns.len().max(1);
+            let next_pat = (proj.active_pattern + 1) % pat_count;
+            let next_lbl = if let Some(q) = tel.queued_pattern {
+                format!("NEXT PAT -> {}*", (b'A' + q as u8) as char)
+            } else {
+                format!("NEXT PAT -> {}", (b'A' + next_pat as u8) as char)
+            };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(next_lbl).strong().size(10.5).color(Color32::WHITE))
+                        .fill(if tel.queued_pattern.is_some() {
+                            Color32::from_rgb(245, 165, 36)
+                        } else {
+                            Color32::from_rgb(44, 96, 86)
+                        })
+                        .min_size(Vec2::new(84.0, 26.0)),
+                )
+                .on_hover_text("Swap to next Bank pattern (quantized on bar downbeat while playing)")
+                .clicked()
+            {
+                if playing && self.quantized_pat_swap {
+                    self.engine.send_live(LiveEvent::QueuePatternSwap(Some(next_pat)));
+                } else {
+                    proj.active_pattern = next_pat;
+                    self.engine.send_live(LiveEvent::QueuePatternSwap(None));
+                }
+            }
+        });
+    }
+
     fn ui_vibe_macros_and_dj_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -5550,119 +6244,7 @@ impl FunKeySynthApp {
             ui.add_space(6.0);
 
             // Live DJ Performance Buttons
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("DJ LIVE:").strong().size(12.0).color(Color32::from_rgb(255, 168, 52)));
-                ui.separator();
-
-                let (drop_label, drop_fill, drop_tip) = match tel.drop_phase.as_str() {
-                    "BUILD" => (
-                        format!("BUILD {:.0}%", tel.drop_progress * 100.0),
-                        Color32::from_rgb(245, 148, 36),
-                        "Drop macro building! Click again to cancel build.",
-                    ),
-                    "HOLD..." => (
-                        "HOLD...".to_string(),
-                        Color32::from_rgb(42, 198, 232),
-                        "Pre-drop tension cut! Massive impact incoming...",
-                    ),
-                    "DROP!" => (
-                        "DROP!".to_string(),
-                        Color32::from_rgb(235, 58, 138),
-                        "Drop impact active! Click to queue another drop.",
-                    ),
-                    _ => (
-                        "BASS DROP".to_string(),
-                        Color32::from_rgb(208, 66, 98),
-                        "Launches configurable multi-stage Bass Drop Macro: cuts instruments, accelerates drums, sweeps riser -> massive layered impact!",
-                    ),
-                };
-                let drop_btn = egui::Button::new(RichText::new(drop_label).strong().color(Color32::WHITE))
-                    .fill(drop_fill)
-                    .min_size(Vec2::new(112.0, 28.0));
-                if ui.add(drop_btn).on_hover_text(drop_tip).clicked() {
-                    self.engine.send_live(LiveEvent::TriggerBassDrop);
-                }
-
-                let auto_lbl = match proj.drop_macro.auto_drop_bars {
-                    0 => "Off",
-                    8 => "8 Bars",
-                    16 => "16 Bars",
-                    _ => "32 Bars",
-                };
-                ui.label(RichText::new("Auto:").size(11.0).weak());
-                egui::ComboBox::from_id_salt("auto_drop_combo")
-                    .width(68.0)
-                    .selected_text(auto_lbl)
-                    .show_ui(ui, |ui| {
-                        for &(bars, lbl) in &[(0u16, "Off"), (8, "8 Bars"), (16, "16 Bars"), (32, "32 Bars")] {
-                            ui.selectable_value(&mut proj.drop_macro.auto_drop_bars, bars, lbl);
-                        }
-                    });
-
-                toggle_pill(
-                    ui,
-                    "Drop Setup",
-                    &mut self.show_drop_setup,
-                    Color32::from_rgb(235, 118, 86),
-                    "Configure Drop Macro build length, instrument cuts, accelerating drums, riser sweep, pre-drop gap & auto-drop",
-                );
-
-                let mut drum_cut = self.engine.drum_cut.load(Ordering::Relaxed);
-                let cut_btn = egui::Button::new(
-                    RichText::new(if drum_cut { "DRUM CUT ON" } else { "DRUM CUT" })
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(if drum_cut {
-                    Color32::from_rgb(235, 92, 52)
-                } else {
-                    Color32::from_rgb(44, 52, 74)
-                })
-                .min_size(Vec2::new(108.0, 28.0));
-                if ui.add(cut_btn).clicked() {
-                    drum_cut = !drum_cut;
-                    self.engine.drum_cut.store(drum_cut, Ordering::Relaxed);
-                }
-
-                let build_resp = ui.add(
-                    egui::Button::new(RichText::new("HOLD SNARE BUILD").strong().color(Color32::WHITE))
-                        .fill(if self.engine.snare_build.load(Ordering::Relaxed) {
-                            Color32::from_rgb(245, 165, 36)
-                        } else {
-                            Color32::from_rgb(44, 52, 74)
-                        })
-                        .min_size(Vec2::new(140.0, 28.0)),
-                );
-                self.engine
-                    .snare_build
-                    .store(build_resp.is_pointer_button_down_on(), Ordering::Relaxed);
-
-                let stutter_resp = ui.add(
-                    egui::Button::new(RichText::new("HOLD STUTTER").strong().color(Color32::WHITE))
-                        .fill(if self.stutter_held {
-                            Color32::from_rgb(138, 92, 246)
-                        } else {
-                            Color32::from_rgb(44, 52, 74)
-                        })
-                        .min_size(Vec2::new(118.0, 28.0)),
-                );
-                let down = stutter_resp.is_pointer_button_down_on();
-                if down != self.stutter_held {
-                    self.stutter_held = down;
-                    proj.fx.repeat = if down { 0.92 } else { 0.0 };
-                }
-
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("FILL").strong().color(Color32::WHITE))
-                            .fill(Color32::from_rgb(44, 52, 74))
-                            .min_size(Vec2::new(68.0, 28.0)),
-                    )
-                    .clicked()
-                {
-                    self.engine.send_live(LiveEvent::TriggerFill);
-                }
-            });
+            self.ui_live_jam_controls(ui, proj, tel, playing, true, "studio");
 
             if self.show_drop_setup {
                 ui.add_space(6.0);
@@ -6042,6 +6624,122 @@ impl FunKeySynthApp {
                         }
                     });
             }
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            self.ui_live_jam_controls(ui, proj, tel, playing, false, "party");
+        });
+
+        ui.add_space(10.0);
+
+        // 1b. PROCEDURAL PLAY — AUTONOMOUS QUIRKY AI BAND
+        card_frame(ui, theme, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("PROCEDURAL PLAY — AUTONOMOUS QUIRKY AI BAND")
+                        .strong()
+                        .size(14.0)
+                        .color(Color32::from_rgb(76, 232, 168)),
+                );
+                ui.separator();
+                if toggle_pill(
+                    ui,
+                    if proj.procedural_mode { "PROC PLAY ACTIVE" } else { "START PROC PLAY" },
+                    &mut proj.procedural_mode,
+                    Color32::from_rgb(76, 232, 168),
+                    "Quirky AI jams on your tracks, swaps instruments (including Hammond B-3 & CR-78), and mutates patterns bar by bar!",
+                ) && proj.procedural_mode
+                {
+                    proj.party_mode = false;
+                    proj.auto_beat_mode = false;
+                    if self.proc_pre_snapshot.is_none() {
+                        self.proc_pre_snapshot = Some(proj.clone());
+                    }
+                    procedural_start(proj, &mut self.proc_state);
+                    self.proc_last_bar = None;
+                    if !playing {
+                        self.engine.playing.store(true, Ordering::Relaxed);
+                    }
+                }
+                if ui.button("Mutate Now").clicked() {
+                    procedural_mutate_now(proj, &mut self.proc_state);
+                }
+                if ui.button("Reroll Band").clicked() {
+                    procedural_reroll_band(proj, &mut self.proc_state);
+                }
+                if ui.button("Fresh Song").clicked() {
+                    procedural_compose_fresh(proj, &mut self.proc_state);
+                }
+                if let Some(snap) = &self.proc_pre_snapshot {
+                    if ui
+                        .button("Revert Pre-AI")
+                        .on_hover_text("Restore your project from before Procedural Play started")
+                        .clicked()
+                    {
+                        *proj = snap.clone();
+                        proj.procedural_mode = false;
+                        self.set_toast(ui.ctx(), "Restored pre-AI project snapshot");
+                    }
+                }
+            });
+
+            ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("AI Chaos:");
+                ui.add(egui::Slider::new(&mut proj.procedural.chaos, 0.0..=1.0).max_decimals(2));
+                ui.checkbox(&mut proj.procedural.remix_existing, "Remix My Tracks");
+                ui.checkbox(&mut proj.procedural.auto_pick_instruments, "Auto-Pick Instruments");
+                ui.separator();
+                ui.label("Swap Every:");
+                for &bars in &[2u8, 4, 8] {
+                    ui.selectable_value(&mut proj.procedural.swap_every_bars, bars, format!("{bars} bars"));
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Style:");
+                for &st in &ProceduralStyle::ALL {
+                    ui.selectable_value(&mut proj.procedural.style, st, st.name());
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Lock Tracks:");
+                for &tr in &TrackId::STUDIO_TRACKS {
+                    if let Some(si) = tr.studio_index() {
+                        let locked = &mut proj.procedural.track_locks[si];
+                        let lbl = format!("{}{}", if *locked { "🔒 " } else { "" }, tr.short_name());
+                        ui.toggle_value(locked, lbl);
+                    }
+                }
+            });
+
+            ui.add_space(5.0);
+            egui::Frame::none()
+                .fill(theme.control_bg())
+                .rounding(Rounding::same(6.0))
+                .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                .stroke(Stroke::new(1.0_f32, theme.border()))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!("AI THOUGHT LOG — {}", self.proc_state.mood_label))
+                            .strong()
+                            .size(11.0)
+                            .color(Color32::from_rgb(76, 232, 168)),
+                    );
+                    for (idx, line) in self.proc_state.action_log.iter().take(5).enumerate() {
+                        let col = if idx == 0 {
+                            Color32::from_rgb(218, 245, 228)
+                        } else {
+                            Color32::from_rgb(156, 170, 190)
+                        };
+                        ui.label(RichText::new(line).size(11.0).color(col));
+                    }
+                });
         });
 
         ui.add_space(10.0);
@@ -6576,7 +7274,8 @@ impl FunKeySynthApp {
                                             (3, "FM & Digital"),
                                             (4, "Orchestral"),
                                             (5, "Acoustic"),
-                                            (6, "User"),
+                                            (6, "Vintage / Organ"),
+                                            (7, "User"),
                                         ] {
                                             ui.selectable_value(&mut self.preset_cat_filter, ci, clbl);
                                         }
@@ -6597,7 +7296,7 @@ impl FunKeySynthApp {
                                         .show(ui, |ui| {
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                                                if self.preset_cat_filter != 6 {
+                                                if self.preset_cat_filter != 7 {
                                                     for (pi, &pname) in lab_presets.iter().enumerate() {
                                                         let cat = voice_preset_category(preset_track, pi);
                                                         let pkey = format!("{}:{}", preset_track.role_name(), pname);
@@ -6609,6 +7308,7 @@ impl FunKeySynthApp {
                                                             3 => cat == "FM & Digital",
                                                             4 => cat == "Orchestral",
                                                             5 => cat == "Acoustic",
+                                                            6 => cat == "Organ / Retro" || cat == "Retro / CR-78",
                                                             _ => true,
                                                         };
                                                         if !cat_ok {
@@ -6643,7 +7343,7 @@ impl FunKeySynthApp {
                                                         }
                                                     }
                                                 }
-                                                if self.preset_cat_filter == 0 || self.preset_cat_filter == 6 {
+                                                if self.preset_cat_filter == 0 || self.preset_cat_filter == 7 {
                                                     for up in &self.user_patches {
                                                         let matches_track = if active_extra.is_some() {
                                                             matches!(up.data, UserPatchData::Moog(_))
@@ -6960,6 +7660,12 @@ impl FunKeySynthApp {
                                 if ui.button("80s Linn").clicked() {
                                     proj.drums.set_all_model(DrumModel::Linn80s);
                                 }
+                                if ui.button("CR-78").clicked() {
+                                    proj.drums.set_all_model(DrumModel::Cr78);
+                                }
+                                if ui.button("Hammond").clicked() {
+                                    proj.drums.set_all_model(DrumModel::HammondDrums);
+                                }
                                 if ui.button("Hybrid 808/909").clicked() {
                                     proj.drums.set_hybrid();
                                 }
@@ -6967,6 +7673,25 @@ impl FunKeySynthApp {
                                     for v in &mut proj.drums.voices {
                                         v.mute = false;
                                     }
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Classic Rhythm:");
+                                egui::ComboBox::from_id_salt("soundlab_classic_drum_pat")
+                                    .width(165.0)
+                                    .selected_text(self.selected_classic_drum_pat.name())
+                                    .show_ui(ui, |ui| {
+                                        for &cp in &ClassicDrumPattern::ALL {
+                                            ui.selectable_value(&mut self.selected_classic_drum_pat, cp, cp.name());
+                                        }
+                                    });
+                                if ui.button("Load Pattern").clicked() {
+                                    let pat = self.selected_classic_drum_pat;
+                                    let seed = self.next_seed();
+                                    proj.current_pattern_mut().drums = generate_classic_drum_pattern(pat, seed);
+                                    proj.drums.set_all_model(pat.recommended_model());
+                                    proj.auto_beat_mode = false;
+                                    self.set_toast(ui.ctx(), format!("Loaded {} pattern", pat.name()));
                                 }
                             });
                             ui.add(egui::Slider::new(&mut proj.drums.accent_level, 0.0..=1.0).text("Global Accent"));
@@ -7354,8 +8079,1574 @@ impl FunKeySynthApp {
             });
         });
     }
+
+    fn remove_extra_track(&mut self, proj: &mut Project, rm_e: usize) {
+        if rm_e >= proj.extra_tracks.len() {
+            return;
+        }
+        proj.extra_tracks.remove(rm_e);
+        for pat in &mut proj.patterns {
+            if rm_e < pat.extra_seqs.len() {
+                pat.extra_seqs.remove(rm_e);
+            }
+        }
+        if self.selected_extra == Some(rm_e) {
+            self.selected_extra = if proj.extra_tracks.is_empty() {
+                None
+            } else {
+                Some(rm_e.min(proj.extra_tracks.len() - 1))
+            };
+        } else if let Some(cur) = self.selected_extra {
+            if cur > rm_e {
+                self.selected_extra = Some(cur - 1);
+            }
+        }
+        if self.armed_record == Some(RecordTarget::Extra(rm_e)) {
+            self.armed_record = None;
+        } else if let Some(RecordTarget::Extra(cur)) = self.armed_record {
+            if cur > rm_e {
+                self.armed_record = Some(RecordTarget::Extra(cur - 1));
+            }
+        }
+        self.rack_latched_notes.retain(|(tgt, _)| *tgt != RecordTarget::Extra(rm_e));
+    }
+
+    fn release_all_rack_latched(&mut self, ctx: &egui::Context, proj: &mut Project, playing: bool) {
+        let notes: Vec<(RecordTarget, u8)> = self.rack_latched_notes.drain(..).collect();
+        for (tgt, midi) in notes {
+            self.release_held_note(ctx, proj, HeldNote::Melodic(tgt, midi), playing);
+        }
+    }
+
+    fn load_rack_instrument(
+        &mut self,
+        ctx: &egui::Context,
+        proj: &mut Project,
+        panel: HardwarePanelKind,
+    ) -> Option<usize> {
+        if proj.extra_tracks.len() >= MAX_EXTRA_TRACKS {
+            self.set_toast(ctx, "Max 10 loaded tracks reached — remove a layer first");
+            return None;
+        }
+        let n = proj.extra_tracks.len();
+        let mut tr = ExtraTrack {
+            panel,
+            volume: 0.72,
+            pan: if n % 2 == 0 { -0.14 } else { 0.14 },
+            color: panel.accent_rgb(),
+            ..ExtraTrack::default()
+        };
+        match panel {
+            HardwarePanelKind::Patch2600 => {
+                tr.preset_idx = 0;
+                tr.synth.engine = SynthEngine::Arp2600;
+                tr.synth.engine_bank = 0;
+                tr.synth.arp2600 = Arp2600Params::from_bank(0);
+                tr.synth.poly_mode = false;
+                tr.name = "PATCH-2600".to_string();
+            }
+            HardwarePanelKind::TonewheelB88 => {
+                apply_extra_track_preset(&mut tr, 30); // Hammond B-3 Organ
+                tr.preset_idx = 0;
+                tr.synth.engine = SynthEngine::HammondOrgan;
+                tr.synth.engine_bank = 0;
+                tr.synth.organ = OrganParams::from_bank(0);
+                tr.synth.leslie_mix = 0.85;
+                tr.name = "TONEWHEEL B-88".to_string();
+            }
+            HardwarePanelKind::CompuBeat78 => {
+                apply_extra_track_preset(&mut tr, 34); // CompuRhythm CR-78
+                tr.preset_idx = 2;
+                tr.synth.engine = SynthEngine::CompuRhythm;
+                tr.synth.engine_bank = 2;
+                tr.synth.cr78 = Cr78PanelState::default();
+                tr.synth.amp_decay = 0.45;
+                tr.name = "COMPUBEAT-78".to_string();
+            }
+            HardwarePanelKind::GuitarAmp => {
+                tr.preset_idx = 0;
+                tr.synth.engine = SynthEngine::ElectricGuitar;
+                tr.synth.engine_bank = 0;
+                tr.synth.engine_morph = 0.25;
+                tr.synth.amp_cab = 0.70;
+                tr.synth.cutoff = 4400.0;
+                tr.synth.resonance = 0.22;
+                tr.synth.drive = 0.56;
+                tr.synth.poly_mode = true;
+                tr.synth.amp_attack = 0.003;
+                tr.synth.amp_decay = 0.68;
+                tr.synth.amp_sustain = 0.72;
+                tr.synth.amp_release = 0.18;
+                tr.name = "TUBE STACK-59".to_string();
+            }
+            HardwarePanelKind::MonolithD | HardwarePanelKind::Auto => {
+                tr.preset_idx = 0;
+                tr.synth.engine_bank = 0;
+                tr.synth.apply_minimoog_preset(0);
+                tr.name = "MONOLITH-D".to_string();
+            }
+        }
+        proj.extra_tracks.push(tr);
+        // Inherit current Studio pattern step count so newly loaded Rack synths have immediate 16..64 parity!
+        let pat_sc = proj.current_pattern().drums.step_count;
+        let mut empty_seq = crate::model::MelodicTrackSeq::with_default_note(
+            proj.root_note + 60,
+            pat_sc,
+        );
+        empty_seq.clear();
+        for pat in &mut proj.patterns {
+            pat.extra_seqs.push(empty_seq.clone());
+        }
+        self.selected_extra = Some(n);
+        self.keyboard_mode = KeyboardMode::Chromatic;
+        proj.auto_chord_mode = false;
+        self.rack_browser_open = false;
+        self.set_toast(
+            ctx,
+            format!("Loaded {} into Studio Track #{} (live-playable / Solo / REC)", panel.name(), 7 + n),
+        );
+        Some(n)
+    }
+
+    fn collect_held_midi_for_target(&self, target: RecordTarget) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &(_, h) in &self.held_keys {
+            if let HeldNote::Melodic(t, m) = h {
+                if t == target && !out.contains(&m) {
+                    out.push(m);
+                }
+            }
+        }
+        for &h in &self.held_midi {
+            if let HeldNote::Melodic(t, m) = h {
+                if t == target && !out.contains(&m) {
+                    out.push(m);
+                }
+            }
+        }
+        if let Some(HeldNote::Melodic(t, m)) = self.held_mouse {
+            if t == target && !out.contains(&m) {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    fn apply_hardware_keyboard_output(
+        &mut self,
+        ctx: &egui::Context,
+        proj: &mut Project,
+        play_target: RecordTarget,
+        kb_out: crate::panel_ui::HardwareKeyboardOutput,
+        playing: bool,
+        cur_step: usize,
+    ) {
+        if kb_out.octave_delta != 0 {
+            self.octave_offset = (self.octave_offset + kb_out.octave_delta).clamp(-2, 2);
+        }
+        if kb_out.toggle_hold {
+            self.rack_hold_latch = !self.rack_hold_latch;
+            if !self.rack_hold_latch {
+                self.release_all_rack_latched(ctx, proj, playing);
+            }
+        }
+        if kb_out.pitch_bend.is_some() || kb_out.mod_wheel.is_some() {
+            let apply_wheels = |m: &mut MoogParams| {
+                if m.engine == SynthEngine::Arp2600 {
+                    if let Some(pb) = kb_out.pitch_bend {
+                        m.arp2600.pitch_bend = pb;
+                    }
+                    if let Some(mw) = kb_out.mod_wheel {
+                        m.arp2600.mod_wheel = mw;
+                    }
+                } else {
+                    if let Some(pb) = kb_out.pitch_bend {
+                        m.pitch_bend = pb;
+                    }
+                    if let Some(mw) = kb_out.mod_wheel {
+                        m.mod_wheel = mw;
+                    }
+                }
+            };
+            match play_target {
+                RecordTarget::Extra(ei) => {
+                    if let Some(tr) = proj.extra_tracks.get_mut(ei) {
+                        apply_wheels(&mut tr.synth);
+                    }
+                }
+                RecordTarget::Core(TrackId::Moog) => apply_wheels(&mut proj.moog),
+                RecordTarget::Core(TrackId::MoogPad) => apply_wheels(&mut proj.moog_pad),
+                _ => {}
+            }
+        }
+
+        if self.rack_hold_latch {
+            if let Some(midi) = kb_out.clicked_midi {
+                if let Some(pos) = self
+                    .rack_latched_notes
+                    .iter()
+                    .position(|&(t, m)| t == play_target && m == midi)
+                {
+                    self.rack_latched_notes.remove(pos);
+                    self.release_held_note(ctx, proj, HeldNote::Melodic(play_target, midi), playing);
+                } else {
+                    let is_poly = match play_target {
+                        RecordTarget::Extra(ei) => proj.extra_tracks.get(ei).map(|t| t.synth.poly_mode).unwrap_or(true),
+                        RecordTarget::Core(TrackId::Moog) => proj.moog.poly_mode,
+                        RecordTarget::Core(TrackId::MoogPad) => true,
+                        _ => false,
+                    };
+                    if !is_poly {
+                        self.release_all_rack_latched(ctx, proj, playing);
+                    }
+                    self.play_and_record_note_down(
+                        ctx, proj, play_target, midi, 0.88, playing, cur_step,
+                    );
+                    self.rack_latched_notes.push((play_target, midi));
+                }
+            }
+            return;
+        }
+
+        if let Some(midi) = kb_out.pointer_down_midi {
+            let same_held = matches!(
+                self.held_mouse,
+                Some(HeldNote::Melodic(t, m)) if t == play_target && m == midi
+            );
+            if !same_held {
+                if let Some(prev) = self.held_mouse.take() {
+                    self.release_held_note(ctx, proj, prev, playing);
+                }
+                let held = self.play_and_record_note_down(
+                    ctx, proj, play_target, midi, 0.88, playing, cur_step,
+                );
+                self.held_mouse = Some(held);
+            }
+        } else if kb_out.pointer_released && self.held_mouse_pad.is_none() {
+            if let Some(prev) = self.held_mouse.take() {
+                self.release_held_note(ctx, proj, prev, playing);
+            }
+        }
+    }
+
+    fn ui_rack_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        proj: &mut Project,
+        tel: &EngineTelemetry,
+        playing: bool,
+        cur_step: usize,
+        _accent: Color32,
+        theme: StudioTheme,
+    ) {
+        // 1. UNIFIED ARTURIA CHROME TOP BAR (LOADED INSTRUMENT TABS + BROWSER + STUDIO/SOLO/REC STRIP)
+        let mut close_extra_idx: Option<usize> = None;
+        let mut open_studio_clicked = false;
+        let mut load_panel_req: Option<HardwarePanelKind> = None;
+
+        egui::Frame::none()
+            .fill(Color32::from_rgb(20, 23, 30))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 64, 82)))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                // Row 1: Direct Studio Instrument Tabs (Drums, Bass, Chords, Lead, 303 + Loaded ExtraTracks) + Add Synth
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                    let active_drum_tag = if proj.drums.voices.iter().all(|v| v.model == DrumModel::Tr808) {
+                        "DRUMS • 808"
+                    } else if proj.drums.voices.iter().all(|v| v.model == DrumModel::Tr909) {
+                        "DRUMS • 909"
+                    } else if proj.drums.voices.iter().all(|v| v.model == DrumModel::Linn80s) {
+                        "DRUMS • LINN"
+                    } else if proj.drums.voices.iter().all(|v| v.model == DrumModel::Acoustic) {
+                        "DRUMS • ACOU"
+                    } else if proj.drums.voices.iter().all(|v| v.model == DrumModel::Cr78) {
+                        "DRUMS • CR-78"
+                    } else if proj.drums.voices.iter().all(|v| v.model == DrumModel::HammondDrums) {
+                        "DRUMS • HAMM"
+                    } else {
+                        "DRUMS • HYBRID"
+                    };
+
+                    for &(tr, lbl) in &[
+                        (TrackId::Drums, active_drum_tag),
+                        (TrackId::Moog, "BASS"),
+                        (TrackId::MoogPad, "CHORDS"),
+                        (TrackId::Monologue, "LEAD"),
+                        (TrackId::Tb303, "303 ACID"),
+                    ] {
+                        let sel = self.selected_extra.is_none() && self.selected_track == tr;
+                        let tc = track_color(tr);
+                        let btn = egui::Button::new(
+                            RichText::new(lbl)
+                                .strong()
+                                .size(11.0)
+                                .color(if sel { Color32::from_rgb(16, 18, 22) } else { tc }),
+                        )
+                        .fill(if sel { tc } else { Color32::from_rgb(30, 34, 46) })
+                        .stroke(Stroke::new(1.0_f32, if sel { tc } else { Color32::from_rgb(56, 62, 78) }));
+                        if ui.add(btn).clicked() {
+                            self.selected_track = tr;
+                            self.selected_extra = None;
+                        }
+                    }
+
+                    for ei in 0..proj.extra_tracks.len() {
+                        let tr = &proj.extra_tracks[ei];
+                        let sel = self.selected_extra == Some(ei);
+                        let ec = Color32::from_rgb(tr.color[0], tr.color[1], tr.color[2]);
+                        let armed = self.armed_record == Some(RecordTarget::Extra(ei));
+                        let short_n: String = tr.name.chars().take(13).collect();
+                        let mut tag = String::new();
+                        if tr.solo {
+                            tag.push_str(" [S]");
+                        }
+                        if tr.mute {
+                            tag.push_str(" [M]");
+                        }
+                        if armed {
+                            tag.push_str(" ●");
+                        }
+                        let tab_lbl = format!("T{}: {short_n}{tag}", 7 + ei);
+                        egui::Frame::none()
+                            .fill(if sel { ec.gamma_multiply(0.24) } else { Color32::from_rgb(28, 32, 44) })
+                            .rounding(Rounding::same(5.0))
+                            .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                            .stroke(Stroke::new(
+                                if sel { 1.5_f32 } else { 1.0_f32 },
+                                if armed {
+                                    Color32::from_rgb(232, 62, 78)
+                                } else if sel {
+                                    ec
+                                } else {
+                                    Color32::from_rgb(56, 62, 78)
+                                },
+                            ))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(tab_lbl)
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(if sel { Color32::WHITE } else { ec }),
+                                            )
+                                            .fill(Color32::TRANSPARENT),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.selected_extra = Some(ei);
+                                    }
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text("Unload from Rack & Studio Tracks")
+                                        .clicked()
+                                    {
+                                        close_extra_idx = Some(ei);
+                                    }
+                                });
+                            });
+                    }
+
+                    if proj.extra_tracks.len() < MAX_EXTRA_TRACKS {
+                        let b_btn = egui::Button::new(
+                            RichText::new(if self.rack_browser_open {
+                                "▲ Close Shelf"
+                            } else {
+                                "+ Add Synth"
+                            })
+                            .strong()
+                            .size(11.0)
+                            .color(Color32::from_rgb(16, 18, 22)),
+                        )
+                        .fill(Color32::from_rgb(82, 232, 180));
+                        if ui.add(b_btn).clicked() {
+                            self.rack_browser_open = !self.rack_browser_open;
+                        }
+                    }
+                });
+
+                // Collapsible 5-card visual Hardware Shelf
+                if self.rack_browser_open && proj.extra_tracks.len() < MAX_EXTRA_TRACKS {
+                    ui.add_space(6.0);
+                    let avail = ui.available_width();
+                    let cols = if avail >= 1060.0 {
+                        5
+                    } else if avail >= 760.0 {
+                        3
+                    } else {
+                        2
+                    };
+                    for chunk in HardwarePanelKind::LOADABLE.chunks(cols) {
+                        ui.columns(chunk.len(), |cols_ui| {
+                            for (ci, &panel) in chunk.iter().enumerate() {
+                                let [ar, ag, ab] = panel.accent_rgb();
+                                let pcol = Color32::from_rgb(ar, ag, ab);
+                                cols_ui[ci].vertical(|ui| {
+                                    egui::Frame::none()
+                                        .fill(Color32::from_rgb(16, 18, 24))
+                                        .rounding(Rounding::same(6.0))
+                                        .inner_margin(egui::Margin::same(8.0))
+                                        .stroke(Stroke::new(1.2_f32, pcol.gamma_multiply(0.65)))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            crate::panel_ui::draw_mini_hardware_preview(
+                                                ui,
+                                                panel,
+                                                ui.available_width(),
+                                                42.0,
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new(panel.name())
+                                                    .strong()
+                                                    .size(12.0)
+                                                    .color(pcol),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(panel.tagline()).size(10.0).weak(),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(4.0);
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("+ Load to Studio & Play")
+                                                            .strong()
+                                                            .size(10.5)
+                                                            .color(Color32::from_rgb(16, 18, 22)),
+                                                    )
+                                                    .fill(pcol),
+                                                )
+                                                .clicked()
+                                            {
+                                                load_panel_req = Some(panel);
+                                            }
+                                        });
+                                });
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
+
+                // Row 2: Flush Instrument Controls (Preset, Riff, SOLO, MUTE, Vol %, REC Loop, Studio)
+                let active_tgt_row = self.active_target(proj);
+                let is_armed_row = self.armed_record == Some(active_tgt_row);
+                let rec_col = Color32::from_rgb(232, 62, 78);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+
+                    if let Some(ei) = self.selected_extra.filter(|&i| i < proj.extra_tracks.len()) {
+                        let resolved = proj.extra_tracks[ei].resolved_panel();
+                        match resolved {
+                            HardwarePanelKind::Patch2600 => {
+                                let presets = SynthEngine::Arp2600.bank_names();
+                                let cur_p = (proj.extra_tracks[ei].synth.engine_bank as usize) % presets.len();
+                                let apply_arp = |tr: &mut ExtraTrack, pi: usize| {
+                                    tr.preset_idx = pi;
+                                    tr.synth.engine = SynthEngine::Arp2600;
+                                    tr.synth.engine_bank = pi as u8;
+                                    tr.synth.arp2600 = Arp2600Params::from_bank(pi as u8);
+                                    tr.synth.poly_mode = tr.synth.arp2600.voice_mode >= 1;
+                                };
+                                if ui.small_button("◀").clicked() {
+                                    let next_p = (cur_p + presets.len() - 1) % presets.len();
+                                    apply_arp(&mut proj.extra_tracks[ei], next_p);
+                                }
+                                egui::ComboBox::from_id_salt(("rack_util_preset", ei))
+                                    .width(148.0)
+                                    .selected_text(presets[cur_p])
+                                    .show_ui(ui, |ui| {
+                                        for (pi, &pname) in presets.iter().enumerate() {
+                                            if ui.selectable_label(cur_p == pi, pname).clicked() {
+                                                apply_arp(&mut proj.extra_tracks[ei], pi);
+                                            }
+                                        }
+                                    });
+                                if ui.small_button("▶").clicked() {
+                                    let next_p = (cur_p + 1) % presets.len();
+                                    apply_arp(&mut proj.extra_tracks[ei], next_p);
+                                }
+                            }
+                            HardwarePanelKind::TonewheelB88 => {
+                                let presets = SynthEngine::HammondOrgan.bank_names();
+                                let cur_p = (proj.extra_tracks[ei].synth.engine_bank as usize) % presets.len();
+                                let apply_org = |tr: &mut ExtraTrack, pi: usize| {
+                                    tr.preset_idx = pi;
+                                    tr.synth.engine = SynthEngine::HammondOrgan;
+                                    tr.synth.engine_bank = pi as u8;
+                                    tr.synth.organ = OrganParams::from_bank(pi as u8);
+                                };
+                                if ui.small_button("◀").clicked() {
+                                    let next_p = (cur_p + presets.len() - 1) % presets.len();
+                                    apply_org(&mut proj.extra_tracks[ei], next_p);
+                                }
+                                egui::ComboBox::from_id_salt(("rack_util_preset", ei))
+                                    .width(148.0)
+                                    .selected_text(presets[cur_p])
+                                    .show_ui(ui, |ui| {
+                                        for (pi, &pname) in presets.iter().enumerate() {
+                                            if ui.selectable_label(cur_p == pi, pname).clicked() {
+                                                apply_org(&mut proj.extra_tracks[ei], pi);
+                                            }
+                                        }
+                                    });
+                                if ui.small_button("▶").clicked() {
+                                    let next_p = (cur_p + 1) % presets.len();
+                                    apply_org(&mut proj.extra_tracks[ei], next_p);
+                                }
+                            }
+                            HardwarePanelKind::CompuBeat78 => {
+                                let presets = SynthEngine::CompuRhythm.bank_names();
+                                let cur_p = (proj.extra_tracks[ei].synth.engine_bank as usize) % presets.len();
+                                let apply_cb = |tr: &mut ExtraTrack, pi: usize| {
+                                    tr.preset_idx = pi;
+                                    tr.synth.engine = SynthEngine::CompuRhythm;
+                                    tr.synth.engine_bank = pi as u8;
+                                };
+                                if ui.small_button("◀").clicked() {
+                                    let next_p = (cur_p + presets.len() - 1) % presets.len();
+                                    apply_cb(&mut proj.extra_tracks[ei], next_p);
+                                }
+                                egui::ComboBox::from_id_salt(("rack_util_preset", ei))
+                                    .width(148.0)
+                                    .selected_text(presets[cur_p])
+                                    .show_ui(ui, |ui| {
+                                        for (pi, &pname) in presets.iter().enumerate() {
+                                            if ui.selectable_label(cur_p == pi, pname).clicked() {
+                                                apply_cb(&mut proj.extra_tracks[ei], pi);
+                                            }
+                                        }
+                                    });
+                                if ui.small_button("▶").clicked() {
+                                    let next_p = (cur_p + 1) % presets.len();
+                                    apply_cb(&mut proj.extra_tracks[ei], next_p);
+                                }
+                            }
+                            HardwarePanelKind::GuitarAmp => {
+                                let presets = SynthEngine::ElectricGuitar.bank_names();
+                                let cur_p = (proj.extra_tracks[ei].synth.engine_bank as usize) % presets.len();
+                                let apply_gtr = |tr: &mut ExtraTrack, pi: usize| {
+                                    tr.preset_idx = pi;
+                                    tr.synth.engine = SynthEngine::ElectricGuitar;
+                                    tr.synth.engine_bank = pi as u8;
+                                };
+                                if ui.small_button("◀").clicked() {
+                                    let next_p = (cur_p + presets.len() - 1) % presets.len();
+                                    apply_gtr(&mut proj.extra_tracks[ei], next_p);
+                                }
+                                egui::ComboBox::from_id_salt(("rack_util_preset", ei))
+                                    .width(164.0)
+                                    .selected_text(presets[cur_p])
+                                    .show_ui(ui, |ui| {
+                                        for (pi, &pname) in presets.iter().enumerate() {
+                                            if ui.selectable_label(cur_p == pi, pname).clicked() {
+                                                apply_gtr(&mut proj.extra_tracks[ei], pi);
+                                            }
+                                        }
+                                    });
+                                if ui.small_button("▶").clicked() {
+                                    let next_p = (cur_p + 1) % presets.len();
+                                    apply_gtr(&mut proj.extra_tracks[ei], next_p);
+                                }
+                            }
+                            HardwarePanelKind::MonolithD | HardwarePanelKind::Auto => {
+                                let presets = &MoogParams::MINIMOOG_PRESETS;
+                                let cur_p = (proj.extra_tracks[ei].synth.engine_bank as usize) % presets.len();
+                                let apply_md = |tr: &mut ExtraTrack, pi: usize| {
+                                    tr.preset_idx = pi;
+                                    tr.synth.engine_bank = pi as u8;
+                                    tr.synth.apply_minimoog_preset(pi);
+                                };
+                                if ui.small_button("◀").clicked() {
+                                    let next_p = (cur_p + presets.len() - 1) % presets.len();
+                                    apply_md(&mut proj.extra_tracks[ei], next_p);
+                                }
+                                egui::ComboBox::from_id_salt(("rack_util_preset", ei))
+                                    .width(148.0)
+                                    .selected_text(presets[cur_p])
+                                    .show_ui(ui, |ui| {
+                                        for (pi, &pname) in presets.iter().enumerate() {
+                                            if ui.selectable_label(cur_p == pi, pname).clicked() {
+                                                apply_md(&mut proj.extra_tracks[ei], pi);
+                                            }
+                                        }
+                                    });
+                                if ui.small_button("▶").clicked() {
+                                    let next_p = (cur_p + 1) % presets.len();
+                                    apply_md(&mut proj.extra_tracks[ei], next_p);
+                                }
+                            }
+                        }
+                        if ui
+                            .small_button("🎲 Riff")
+                            .on_hover_text("Generate a chord-locked riff into this track's Studio loop")
+                            .clicked()
+                        {
+                            let prev_sc = self.target_step_count(proj, RecordTarget::Extra(ei));
+                            let seed = self.next_seed();
+                            let mut seq = generate_extra_track_seq(
+                                proj.root_note,
+                                proj.progression_idx,
+                                proj.extra_tracks[ei].preset_idx,
+                                seed,
+                            );
+                            seq.step_count = prev_sc;
+                            if let Some(slot) = proj.current_pattern_mut().extra_seqs.get_mut(ei) {
+                                *slot = seq;
+                            }
+                            self.set_toast(ctx, "Generated chord-locked pattern onto track loop");
+                        }
+                    } else {
+                        let presets = voice_preset_names(self.selected_track);
+                        if !presets.is_empty() && self.selected_track != TrackId::Drums {
+                            let slot_idx = self.selected_track.studio_index().unwrap_or(0);
+                            let cur_p = proj.voice_presets[slot_idx] % presets.len();
+                            egui::ComboBox::from_id_salt(("rack_core_preset", self.selected_track))
+                                .width(138.0)
+                                .selected_text(presets[cur_p])
+                                .show_ui(ui, |ui| {
+                                    for (pi, &pname) in presets.iter().enumerate() {
+                                        if ui.selectable_label(cur_p == pi, pname).clicked() {
+                                            apply_voice_preset(proj, self.selected_track, pi);
+                                        }
+                                    }
+                                });
+                        }
+                    }
+
+                    ui.separator();
+
+                    {
+                        let (vol, mute, solo) = match active_tgt_row {
+                            RecordTarget::Extra(ei) if ei < proj.extra_tracks.len() => {
+                                let tr = &mut proj.extra_tracks[ei];
+                                (&mut tr.volume, &mut tr.mute, &mut tr.solo)
+                            }
+                            RecordTarget::Core(tr) => track_mixer_mut(proj, tr),
+                            RecordTarget::Extra(_) => track_mixer_mut(proj, self.selected_track),
+                        };
+                        let s_btn = egui::Button::new(
+                            RichText::new("SOLO")
+                                .strong()
+                                .size(11.0)
+                                .color(if *solo {
+                                    Color32::from_rgb(16, 18, 22)
+                                } else {
+                                    Color32::from_rgb(245, 202, 72)
+                                }),
+                        )
+                        .fill(if *solo {
+                            Color32::from_rgb(245, 202, 72)
+                        } else {
+                            Color32::from_rgb(38, 34, 24)
+                        });
+                        if ui
+                            .add(s_btn)
+                            .on_hover_text("Solo this instrument (loop playback + live overdub/jam)")
+                            .clicked()
+                        {
+                            *solo = !*solo;
+                            if *solo {
+                                *mute = false;
+                            }
+                        }
+
+                        let m_btn = egui::Button::new(
+                            RichText::new("MUTE")
+                                .strong()
+                                .size(11.0)
+                                .color(if *mute { Color32::WHITE } else { Color32::from_rgb(180, 188, 206) }),
+                        )
+                        .fill(if *mute { Color32::from_rgb(200, 62, 74) } else { Color32::from_rgb(32, 38, 52) });
+                        if ui.add(m_btn).clicked() {
+                            *mute = !*mute;
+                        }
+
+                        let mut vol_pct = (*vol * 100.0).round();
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut vol_pct)
+                                    .range(0.0..=150.0)
+                                    .speed(1.0)
+                                    .prefix("Vol ")
+                                    .suffix("%"),
+                            )
+                            .on_hover_text("Track mixer volume (synced with Studio)")
+                            .changed()
+                        {
+                            *vol = (vol_pct / 100.0).clamp(0.0, 1.5);
+                        }
+                    }
+
+                    let rec_btn = egui::Button::new(
+                        RichText::new(if is_armed_row {
+                            if playing { "● REC LIVE" } else { "● STEP REC" }
+                        } else {
+                            "● REC Loop"
+                        })
+                        .strong()
+                        .size(11.0)
+                        .color(if is_armed_row { Color32::WHITE } else { rec_col }),
+                    )
+                    .fill(if is_armed_row { rec_col } else { Color32::from_rgb(38, 26, 32) });
+                    if ui
+                        .add(rec_btn)
+                        .on_hover_text("Arm this instrument to record into its Studio track loop")
+                        .clicked()
+                    {
+                        self.toggle_arm_record(ctx, proj, active_tgt_row);
+                    }
+                    ui.selectable_value(&mut self.rec_replace, false, "Ovd");
+                    ui.selectable_value(&mut self.rec_replace, true, "Rep");
+                    if ui.small_button("Clear").on_hover_text("Clear loop steps on this track").clicked() {
+                        self.clear_target_pattern(proj, active_tgt_row);
+                        self.set_toast(ctx, "Cleared track loop pattern");
+                    }
+                    if ui.small_button("Studio ↗").on_hover_text("Jump to Studio Mix + Step Grid").clicked() {
+                        open_studio_clicked = true;
+                    }
+
+                    if let Some(learn_tgt) = self.midi_learn_target {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("MIDI LEARN: {}", learn_tgt.name()))
+                                .strong()
+                                .size(10.5)
+                                .color(Color32::from_rgb(255, 208, 72)),
+                        );
+                        if ui.small_button("Cancel").clicked() {
+                            self.midi_learn_target = None;
+                        }
+                    }
+                });
+
+                ui.add_space(3.0);
+                ui.separator();
+                ui.add_space(2.0);
+
+                // Row 3: Studio Sync (Bank A..H Q-Swap, Len 16..64, Bar 1..4, Follow, Copy) + KeyStep MIDI Lock + Jam Deck
+                let sync_sc = self.target_step_count(proj, active_tgt_row);
+                let sync_pages = sync_sc.pages().max(1);
+                self.bar_page = self.bar_page.min(sync_pages.saturating_sub(1));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    ui.label(RichText::new("Bank:").size(10.5).weak());
+                    for b in 0..8 {
+                        let is_active = proj.active_pattern == b;
+                        let is_queued = tel.queued_pattern == Some(b);
+                        let label = if is_queued {
+                            format!("{}*", (b'A' + b as u8) as char)
+                        } else {
+                            format!("{}", (b'A' + b as u8) as char)
+                        };
+                        let txt = if is_queued {
+                            RichText::new(label).strong().color(Color32::from_rgb(245, 178, 52))
+                        } else {
+                            RichText::new(label)
+                        };
+                        if ui.selectable_label(is_active || is_queued, txt).clicked() {
+                            if playing && self.quantized_pat_swap && !is_active {
+                                if is_queued {
+                                    self.engine.send_live(LiveEvent::QueuePatternSwap(None));
+                                } else {
+                                    self.engine.send_live(LiveEvent::QueuePatternSwap(Some(b)));
+                                }
+                            } else {
+                                proj.active_pattern = b;
+                                self.engine.send_live(LiveEvent::QueuePatternSwap(None));
+                            }
+                        }
+                    }
+                    ui.checkbox(&mut self.quantized_pat_swap, "Q-Swap")
+                        .on_hover_text("Queue pattern changes to swap tightly on the next bar downbeat");
+                    ui.separator();
+                    ui.label(RichText::new("Len:").size(10.5).weak());
+                    for &sc in &StepCount::ALL {
+                        if ui.selectable_label(sync_sc == sc, sc.label()).clicked() {
+                            self.set_target_step_count(proj, active_tgt_row, sc);
+                            self.bar_page = self.bar_page.min(sc.pages().saturating_sub(1));
+                            self.step_rec_cursor = self.step_rec_cursor % sc.as_usize().max(1);
+                        }
+                    }
+                    for b in 0..sync_pages {
+                        if ui.selectable_label(self.bar_page == b, format!("Bar {}", b + 1)).clicked() {
+                            self.bar_page = b;
+                            self.follow_playhead = false;
+                        }
+                    }
+                    ui.checkbox(&mut self.follow_playhead, "Follow");
+                    if ui
+                        .small_button("->Next")
+                        .on_hover_text("Copy current 16-step Bar to the next Bar (expands length if needed)")
+                        .clicked()
+                    {
+                        let dst = self.copy_target_page_to_next(proj, active_tgt_row);
+                        self.bar_page = dst;
+                        self.follow_playhead = false;
+                        self.set_toast(ctx, format!("Copied Bar -> Bar {}", dst + 1));
+                    }
+                    if ui
+                        .small_button("Copy->Rest")
+                        .on_hover_text("Copy current 16-step Bar across the remaining bars")
+                        .clicked()
+                    {
+                        let new_sc = self.copy_target_page_to_rest(proj, active_tgt_row, sync_sc);
+                        self.set_toast(
+                            ctx,
+                            format!("Copied Bar {} -> rest ({} steps)", self.bar_page + 1, new_sc.as_usize()),
+                        );
+                    }
+                    ui.separator();
+                    if self.midi_lock_target.is_some_and(|t| !self.target_exists(proj, t)) {
+                        self.midi_lock_target = None;
+                    }
+                    ui.label(RichText::new("MIDI:").size(10.5).weak());
+                    let midi_sel_lbl = match self.midi_lock_target {
+                        Some(t) => Self::target_short_label(proj, t),
+                        None => "Follow Sel".to_string(),
+                    };
+                    egui::ComboBox::from_id_salt("rack_midi_lock_combo")
+                        .width(104.0)
+                        .selected_text(midi_sel_lbl)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(self.midi_lock_target.is_none(), "Follow Selected Tab")
+                                .clicked()
+                            {
+                                self.midi_lock_target = None;
+                            }
+                            for &tr in &[
+                                TrackId::Moog,
+                                TrackId::MoogPad,
+                                TrackId::Monologue,
+                                TrackId::Tb303,
+                                TrackId::Sampler,
+                                TrackId::Drums,
+                            ] {
+                                let tgt = RecordTarget::Core(tr);
+                                let lbl = Self::target_short_label(proj, tgt);
+                                if ui.selectable_label(self.midi_lock_target == Some(tgt), lbl).clicked() {
+                                    self.midi_lock_target = Some(tgt);
+                                }
+                            }
+                            for ei in 0..proj.extra_tracks.len() {
+                                let tgt = RecordTarget::Extra(ei);
+                                let lbl = Self::target_short_label(proj, tgt);
+                                if ui.selectable_label(self.midi_lock_target == Some(tgt), lbl).clicked() {
+                                    self.midi_lock_target = Some(tgt);
+                                }
+                            }
+                        });
+                    let locked_here = self.midi_lock_target == Some(active_tgt_row);
+                    if ui
+                        .selectable_label(locked_here, if locked_here { "Locked" } else { "Lock Here" })
+                        .on_hover_text("Pin KeyStep / MIDI controller to this synth even while switching Rack tabs to edit drums")
+                        .clicked()
+                    {
+                        self.midi_lock_target = if locked_here { None } else { Some(active_tgt_row) };
+                    }
+                    if ui
+                        .selectable_label(self.rack_perform_open, "Live Jam")
+                        .on_hover_text("Show/hide Live DJ Performance controls in Rack")
+                        .clicked()
+                    {
+                        self.rack_perform_open = !self.rack_perform_open;
+                    }
+                });
+            });
+
+        if let Some(rm_e) = close_extra_idx {
+            self.remove_extra_track(proj, rm_e);
+        }
+        if let Some(panel) = load_panel_req {
+            self.load_rack_instrument(ctx, proj, panel);
+        }
+
+        let active_tgt = self.active_target(proj);
+        if self.rack_latched_notes.iter().any(|(t, _)| *t != active_tgt) {
+            self.release_all_rack_latched(ctx, proj, playing);
+        }
+        let is_armed = self.armed_record == Some(active_tgt);
+        let anim_time = ctx.input(|i| i.time);
+
+        if open_studio_clicked {
+            self.tab = StudioTab::Studio;
+        }
+
+        ui.add_space(6.0);
+
+        if self.rack_perform_open {
+            egui::Frame::none()
+                .fill(Color32::from_rgb(20, 24, 32))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(255, 168, 52).gamma_multiply(0.55)))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    self.ui_live_jam_controls(ui, proj, tel, playing, false, "rack");
+                });
+            ui.add_space(6.0);
+        }
+
+        // Snapshot live keyboard + current 16-step bar loop state (synced with Studio 64-step Bar page!)
+        let active_sc = self.target_step_count(proj, active_tgt);
+        let step_len = active_sc.as_usize().max(16);
+        let cur_pages = active_sc.pages().max(1);
+        if playing && self.follow_playhead {
+            self.bar_page = (cur_step % step_len) / 16;
+        }
+        self.bar_page = self.bar_page.min(cur_pages.saturating_sub(1));
+        let page_start = (self.bar_page * 16).min(step_len.saturating_sub(16));
+        let page_cur_step = if playing {
+            let s = cur_step % step_len;
+            if s >= page_start && s < page_start + 16 {
+                Some(s - page_start)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let held_midi = self.collect_held_midi_for_target(active_tgt);
+        let latched_midi: Vec<u8> = self
+            .rack_latched_notes
+            .iter()
+            .filter_map(|&(t, m)| if t == active_tgt { Some(m) } else { None })
+            .collect();
+        let mut active_steps = [false; 16];
+        let mut step_notes = [60u8 + (proj.root_note % 12); 16];
+        let cr78_edit_lane = proj.drums.cr78.selected_edit_voice.min(7);
+        let lane_names = ["BD", "SD", "GUIR", "CLAV", "MARA", "METL", "BONG", "CYM"];
+        let mut step_label = format!(
+            "LOOP STEPS {}-{} — CLICK TO TOGGLE",
+            page_start + 1,
+            page_start + 16
+        );
+        match active_tgt {
+            RecordTarget::Core(TrackId::Drums) => {
+                for i in 0..16 {
+                    active_steps[i] = proj.current_pattern().drums.lanes[cr78_edit_lane].steps[page_start + i].active;
+                }
+                step_label = format!(
+                    "CR-78 STEP LANE: {} ({}-{}) — CLICK TO TOGGLE",
+                    lane_names[cr78_edit_lane],
+                    page_start + 1,
+                    page_start + 16
+                );
+            }
+            RecordTarget::Core(tr) => {
+                if let Some(seq) = proj.current_pattern().melodic(tr) {
+                    for i in 0..16 {
+                        active_steps[i] = seq.steps[page_start + i].active;
+                        step_notes[i] = seq.steps[page_start + i].note;
+                    }
+                }
+            }
+            RecordTarget::Extra(ei) => {
+                if let Some(seq) = proj.current_pattern().extra_seqs.get(ei) {
+                    for i in 0..16 {
+                        active_steps[i] = seq.steps[page_start + i].active;
+                        step_notes[i] = seq.steps[page_start + i].note;
+                    }
+                }
+            }
+        }
+        let step_strip_state = crate::panel_ui::RackStepStripState {
+            active_steps,
+            step_notes,
+            root_note: proj.root_note,
+            current_step: page_cur_step,
+            step_offset: page_start,
+            accent: Self::target_color(proj, active_tgt),
+            label: &step_label,
+        };
+        let is_solo = match active_tgt {
+            RecordTarget::Extra(ei) => proj.extra_tracks.get(ei).map(|t| t.solo).unwrap_or(false),
+            RecordTarget::Core(TrackId::MoogPad) => proj.mixer.moog_pad_solo,
+            RecordTarget::Core(tr) => proj.mixer.channels[tr.index()].solo,
+        };
+        let is_poly = match active_tgt {
+            RecordTarget::Extra(ei) => proj.extra_tracks.get(ei).map(|t| t.synth.poly_mode).unwrap_or(true),
+            RecordTarget::Core(TrackId::Moog) => proj.moog.poly_mode,
+            RecordTarget::Core(TrackId::MoogPad) => true,
+            _ => false,
+        };
+        let (show_wheels, pitch_bend, mod_wheel) = match active_tgt {
+            RecordTarget::Extra(ei) => {
+                if let Some(tr) = proj.extra_tracks.get(ei) {
+                    let pnl = tr.resolved_panel();
+                    let show = matches!(pnl, HardwarePanelKind::Patch2600 | HardwarePanelKind::MonolithD | HardwarePanelKind::Auto);
+                    let (pb, mw) = if tr.synth.engine == SynthEngine::Arp2600 {
+                        (tr.synth.arp2600.pitch_bend, tr.synth.arp2600.mod_wheel)
+                    } else {
+                        (tr.synth.pitch_bend, tr.synth.mod_wheel)
+                    };
+                    (show, pb, mw)
+                } else {
+                    (false, 0.0, 0.0)
+                }
+            }
+            RecordTarget::Core(TrackId::Moog) => (true, proj.moog.pitch_bend, proj.moog.mod_wheel),
+            RecordTarget::Core(TrackId::MoogPad) => {
+                let (pb, mw) = if proj.moog_pad.engine == SynthEngine::Arp2600 {
+                    (proj.moog_pad.arp2600.pitch_bend, proj.moog_pad.arp2600.mod_wheel)
+                } else {
+                    (proj.moog_pad.pitch_bend, proj.moog_pad.mod_wheel)
+                };
+                (proj.moog_pad.engine != SynthEngine::HammondOrgan, pb, mw)
+            }
+            _ => (false, 0.0, 0.0),
+        };
+        let kb_state = crate::panel_ui::HardwareKeyboardState {
+            base_midi: self.chromatic_base_midi(),
+            octave_offset: self.octave_offset,
+            root_note: proj.root_note,
+            scale_intervals: proj.scale.intervals(),
+            held_midi: &held_midi,
+            latched_midi: &latched_midi,
+            hold_latch: self.rack_hold_latch,
+            show_wheels,
+            pitch_bend,
+            mod_wheel,
+            is_armed,
+            is_solo,
+            is_poly,
+            accent: Self::target_color(proj, active_tgt),
+        };
+
+        let mut kb_out = crate::panel_ui::HardwareKeyboardOutput::default();
+        let mut step_toggle: Option<usize> = None;
+        let mut step_note_set: Option<(usize, u8)> = None;
+        let mut step_accent_toggle: Option<usize> = None;
+        let mut step_slide_toggle: Option<usize> = None;
+
+        // 3. RENDER ACTIVE HARDWARE FACEPLATE + INTEGRATED KEYBOARD
+        if let Some(ei) = self.selected_extra.filter(|&i| i < proj.extra_tracks.len()) {
+            let resolved = proj.extra_tracks[ei].resolved_panel();
+            let tr = &mut proj.extra_tracks[ei];
+            match resolved {
+                HardwarePanelKind::Patch2600 => {
+                    let act = crate::panel_ui::render_patch_2600(
+                        ui,
+                        &mut tr.synth.arp2600,
+                        &mut tr.synth.poly_mode,
+                        &self.scope_buf,
+                        &kb_state,
+                        &step_strip_state,
+                        &mut self.midi_learn_target,
+                        "rack_2600",
+                    );
+                    kb_out = act.kb;
+                    step_toggle = act.toggle_step;
+                    step_note_set = act.set_step_note;
+                }
+                HardwarePanelKind::TonewheelB88 => {
+                    let (ko, st) = crate::panel_ui::render_tonewheel_b88(
+                        ui,
+                        &mut tr.synth.organ,
+                        &mut tr.synth.engine_bank,
+                        &mut tr.synth.cutoff,
+                        &mut tr.synth.drive,
+                        &mut tr.synth.amp_cab,
+                        &mut tr.synth.leslie_mix,
+                        &mut tr.synth.leslie_speed,
+                        &self.scope_buf,
+                        &kb_state,
+                        &step_strip_state,
+                        anim_time,
+                        &mut self.midi_learn_target,
+                        "rack_ext",
+                    );
+                    kb_out = ko;
+                    step_toggle = st;
+                }
+                HardwarePanelKind::CompuBeat78 => {
+                    let (ko, st) = crate::panel_ui::render_compubeat_78_synth(
+                        ui,
+                        &mut tr.synth,
+                        &self.scope_buf,
+                        &kb_state,
+                        &step_strip_state,
+                        &mut self.midi_learn_target,
+                        "rack_ext_cb",
+                    );
+                    kb_out = ko;
+                    step_toggle = st;
+                }
+                HardwarePanelKind::GuitarAmp => {
+                    let (ko, st) = crate::panel_ui::render_guitar_amp_rack(
+                        ui,
+                        &mut tr.synth.engine,
+                        &mut tr.synth.engine_bank,
+                        &mut tr.synth.drive,
+                        &mut tr.synth.cutoff,
+                        &mut tr.synth.resonance,
+                        &mut tr.synth.engine_morph,
+                        &mut tr.synth.amp_decay,
+                        &mut tr.synth.amp_cab,
+                        &mut tr.synth.phaser_mix,
+                        &mut tr.synth.poly_mode,
+                        true,
+                        &self.scope_buf,
+                        &kb_state,
+                        &step_strip_state,
+                        &mut self.midi_learn_target,
+                        "rack_ext_gtr",
+                    );
+                    kb_out = ko;
+                    step_toggle = st;
+                }
+                HardwarePanelKind::MonolithD | HardwarePanelKind::Auto => {
+                    let (ko, st) = crate::panel_ui::render_monolith_d_moog(
+                        ui,
+                        &mut tr.synth,
+                        &self.scope_buf,
+                        &kb_state,
+                        &step_strip_state,
+                        anim_time,
+                        &mut self.midi_learn_target,
+                        "rack_ext",
+                    );
+                    kb_out = ko;
+                    step_toggle = st;
+                }
+            }
+        } else {
+            match self.selected_track {
+                TrackId::Drums => {
+                    // Prominent Vintage Drum Machine Switcher (frees 808, 909, LinnDrum, CR-78!)
+                    let all_808 = proj.drums.voices.iter().all(|v| v.model == DrumModel::Tr808);
+                    let all_909 = proj.drums.voices.iter().all(|v| v.model == DrumModel::Tr909);
+                    let all_linn = proj.drums.voices.iter().all(|v| {
+                        matches!(v.model, DrumModel::Linn80s | DrumModel::Acoustic)
+                    });
+                    let all_cr78 = proj.drums.voices.iter().all(|v| {
+                        matches!(v.model, DrumModel::Cr78 | DrumModel::HammondDrums)
+                    });
+                    let is_hybrid = !(all_808 || all_909 || all_linn || all_cr78);
+
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(16, 18, 24))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 62, 78)))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                ui.label(
+                                    RichText::new("DRUM MACHINE:")
+                                        .strong()
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(198, 206, 222)),
+                                );
+                                for &(lbl, sel, col, target_m) in &[
+                                    ("TR-808", all_808, Color32::from_rgb(245, 118, 48), Some(DrumModel::Tr808)),
+                                    ("TR-909", all_909, Color32::from_rgb(242, 134, 52), Some(DrumModel::Tr909)),
+                                    ("LINNDRUM LM-2", all_linn, Color32::from_rgb(104, 198, 255), Some(DrumModel::Linn80s)),
+                                    ("CR-78 COMPUBEAT", all_cr78, Color32::from_rgb(245, 142, 88), Some(DrumModel::Cr78)),
+                                    ("HYBRID 808/909", is_hybrid, Color32::from_rgb(142, 232, 178), None),
+                                ] {
+                                    let btn = egui::Button::new(
+                                        RichText::new(lbl)
+                                            .strong()
+                                            .size(10.5)
+                                            .color(if sel { Color32::from_rgb(16, 18, 22) } else { col }),
+                                    )
+                                    .fill(if sel { col } else { Color32::from_rgb(28, 32, 42) })
+                                    .stroke(Stroke::new(1.0_f32, if sel { col } else { Color32::from_rgb(62, 68, 84) }));
+                                    if ui.add(btn).clicked() {
+                                        if let Some(m) = target_m {
+                                            proj.drums.set_all_model(m);
+                                        } else {
+                                            proj.drums.set_hybrid();
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    ui.add_space(5.0);
+
+                    let mut step_accents = [false; 16];
+                    for i in 0..16 {
+                        step_accents[i] = proj.current_pattern().drums.lanes[cr78_edit_lane].steps[page_start + i].accent;
+                    }
+                    let drum_strip = crate::panel_ui::RackDrumStripState {
+                        active_steps,
+                        accent_steps: step_accents,
+                        current_step: page_cur_step,
+                        step_offset: page_start,
+                        selected_preset: None,
+                        is_hybrid,
+                    };
+
+                    let act = if all_cr78 {
+                        crate::panel_ui::render_compubeat_78_core(
+                            ui,
+                            &mut proj.drums,
+                            &mut proj.bpm,
+                            playing,
+                            anim_time,
+                            &step_strip_state,
+                            &mut self.midi_learn_target,
+                        )
+                    } else if all_909 {
+                        crate::panel_ui::render_tr909_rack(
+                            ui,
+                            &mut proj.drums,
+                            &mut proj.bpm,
+                            &mut proj.swing,
+                            playing,
+                            anim_time,
+                            &drum_strip,
+                            &mut self.midi_learn_target,
+                        )
+                    } else if all_linn {
+                        crate::panel_ui::render_linndrum_rack(
+                            ui,
+                            &mut proj.drums,
+                            &mut proj.bpm,
+                            &mut proj.swing,
+                            playing,
+                            anim_time,
+                            &drum_strip,
+                            &mut self.midi_learn_target,
+                        )
+                    } else {
+                        crate::panel_ui::render_tr808_rack(
+                            ui,
+                            &mut proj.drums,
+                            &mut proj.bpm,
+                            &mut proj.swing,
+                            playing,
+                            anim_time,
+                            &drum_strip,
+                            &mut self.midi_learn_target,
+                        )
+                    };
+
+                    if act.toggle_play {
+                        self.engine.playing.store(!playing, Ordering::Relaxed);
+                    }
+                    if let Some(new_bpm) = act.set_bpm {
+                        proj.bpm = new_bpm.clamp(55.0, 210.0);
+                    }
+                    if let Some(new_sw) = act.set_swing {
+                        proj.swing = new_sw.clamp(0.0, 0.5);
+                    }
+                    if let Some((mdl, pi)) = act.apply_drum_preset {
+                        proj.current_pattern_mut().drums = generate_drum_machine_preset(mdl, pi);
+                        proj.auto_beat_mode = false;
+                        self.set_toast(ctx, format!("Loaded {} pattern #{}", mdl.name(), pi + 1));
+                    }
+                    if act.rebuild_pattern {
+                        let seed = self.next_seed();
+                        proj.current_pattern_mut().drums =
+                            generate_combined_classic_drum_pattern(&proj.drums.cr78, seed);
+                        let only_hammond = (proj.drums.cr78.latched_mask & 0x03FF) == 0
+                            && (proj.drums.cr78.latched_mask & 0x0C00) != 0;
+                        proj.drums.set_all_model(if only_hammond {
+                            DrumModel::HammondDrums
+                        } else {
+                            DrumModel::Cr78
+                        });
+                        proj.auto_beat_mode = false;
+                        self.set_toast(ctx, "Updated CR-78 combined rhythm matrix");
+                    }
+                    if act.manual_fill {
+                        inject_cr78_manual_fill(
+                            &mut proj.current_pattern_mut().drums,
+                            (cur_step / 16) % 4,
+                        );
+                        self.trigger_drum_pad_down(ctx, proj, 1, 0.85, playing, cur_step);
+                        self.set_toast(ctx, "CR-78 Fill-In roll added to current bar");
+                    }
+                    if let Some(vi) = act.trigger_voice {
+                        self.trigger_drum_pad_down(ctx, proj, vi, 0.92, playing, cur_step);
+                    }
+                    step_toggle = act.toggle_step;
+                    step_accent_toggle = act.toggle_step_accent;
+                }
+                TrackId::Moog | TrackId::MoogPad => {
+                    let m = if self.selected_track == TrackId::Moog {
+                        &mut proj.moog
+                    } else {
+                        &mut proj.moog_pad
+                    };
+                    let idp = if self.selected_track == TrackId::Moog {
+                        "rack_moog"
+                    } else {
+                        "rack_pad"
+                    };
+                    if m.engine == SynthEngine::ElectricGuitar {
+                        let (ko, st) = crate::panel_ui::render_guitar_amp_rack(
+                            ui,
+                            &mut m.engine,
+                            &mut m.engine_bank,
+                            &mut m.drive,
+                            &mut m.cutoff,
+                            &mut m.resonance,
+                            &mut m.engine_morph,
+                            &mut m.amp_decay,
+                            &mut m.amp_cab,
+                            &mut m.phaser_mix,
+                            &mut m.poly_mode,
+                            true,
+                            &self.scope_buf,
+                            &kb_state,
+                            &step_strip_state,
+                            &mut self.midi_learn_target,
+                            idp,
+                        );
+                        kb_out = ko;
+                        step_toggle = st;
+                    } else if m.engine == SynthEngine::HammondOrgan {
+                        let (ko, st) = crate::panel_ui::render_tonewheel_b88(
+                            ui,
+                            &mut m.organ,
+                            &mut m.engine_bank,
+                            &mut m.cutoff,
+                            &mut m.drive,
+                            &mut m.amp_cab,
+                            &mut m.leslie_mix,
+                            &mut m.leslie_speed,
+                            &self.scope_buf,
+                            &kb_state,
+                            &step_strip_state,
+                            anim_time,
+                            &mut self.midi_learn_target,
+                            idp,
+                        );
+                        kb_out = ko;
+                        step_toggle = st;
+                    } else if m.engine == SynthEngine::Arp2600 || self.selected_track == TrackId::MoogPad {
+                        let act = crate::panel_ui::render_patch_2600(
+                            ui,
+                            &mut m.arp2600,
+                            &mut m.poly_mode,
+                            &self.scope_buf,
+                            &kb_state,
+                            &step_strip_state,
+                            &mut self.midi_learn_target,
+                            idp,
+                        );
+                        kb_out = act.kb;
+                        step_toggle = act.toggle_step;
+                        step_note_set = act.set_step_note;
+                    } else {
+                        let (ko, st) = crate::panel_ui::render_monolith_d_moog(
+                            ui,
+                            m,
+                            &self.scope_buf,
+                            &kb_state,
+                            &step_strip_state,
+                            anim_time,
+                            &mut self.midi_learn_target,
+                            idp,
+                        );
+                        kb_out = ko;
+                        step_toggle = st;
+                    }
+                }
+                TrackId::Monologue => {
+                    if proj.monologue.engine == SynthEngine::ElectricGuitar {
+                        let mut dummy_poly = false;
+                        let (ko, st) = crate::panel_ui::render_guitar_amp_rack(
+                            ui,
+                            &mut proj.monologue.engine,
+                            &mut proj.monologue.engine_bank,
+                            &mut proj.monologue.drive,
+                            &mut proj.monologue.cutoff,
+                            &mut proj.monologue.resonance,
+                            &mut proj.monologue.engine_morph,
+                            &mut proj.monologue.eg_decay,
+                            &mut proj.monologue.amp_cab,
+                            &mut proj.monologue.phaser_mix,
+                            &mut dummy_poly,
+                            false,
+                            &self.scope_buf,
+                            &kb_state,
+                            &step_strip_state,
+                            &mut self.midi_learn_target,
+                            "rack_mono_gtr",
+                        );
+                        kb_out = ko;
+                        step_toggle = st;
+                    } else if proj.monologue.engine == SynthEngine::HammondOrgan {
+                        let (ko, st) = crate::panel_ui::render_tonewheel_b88(
+                            ui,
+                            &mut proj.monologue.organ,
+                            &mut proj.monologue.engine_bank,
+                            &mut proj.monologue.cutoff,
+                            &mut proj.monologue.drive,
+                            &mut proj.monologue.amp_cab,
+                            &mut proj.monologue.leslie_mix,
+                            &mut proj.monologue.leslie_speed,
+                            &self.scope_buf,
+                            &kb_state,
+                            &step_strip_state,
+                            anim_time,
+                            &mut self.midi_learn_target,
+                            "rack_mono",
+                        );
+                        kb_out = ko;
+                        step_toggle = st;
+                    } else {
+                        let (ko, st) = crate::panel_ui::render_monolith_d_mono(
+                            ui,
+                            &mut proj.monologue,
+                            &self.scope_buf,
+                            &kb_state,
+                            &step_strip_state,
+                            anim_time,
+                            &mut self.midi_learn_target,
+                        );
+                        kb_out = ko;
+                        step_toggle = st;
+                    }
+                }
+                TrackId::Tb303 => {
+                    let pat_303 = proj.current_pattern().tb303.clone();
+                    let len_303 = pat_303.step_count.as_usize().max(1);
+                    let act = crate::panel_ui::render_tb303_rack(
+                        ui,
+                        &mut proj.tb303,
+                        &pat_303,
+                        page_start,
+                        if playing { Some(cur_step % len_303) } else { None },
+                        &self.scope_buf,
+                        &kb_state,
+                        &mut self.midi_learn_target,
+                        "rack_303",
+                    );
+                    kb_out = act.kb;
+                    step_toggle = act.toggle_step;
+                    step_accent_toggle = act.toggle_accent;
+                    step_slide_toggle = act.toggle_slide;
+                    if act.randomize_acid {
+                        let (_, _, _, acid_seq, _) = generate_melodic_tracks(
+                            proj.vibe,
+                            proj.root_note,
+                            proj.progression_idx,
+                            self.next_seed(),
+                        );
+                        proj.current_pattern_mut().tb303 = acid_seq;
+                        self.set_toast(ctx, "Generated key-locked TB-303 acid line");
+                    }
+                }
+                _ => {
+                    card_frame(ui, theme, |ui| {
+                        ui.label(
+                            RichText::new("Click '+ Add Synth' above to load PATCH-2600, TONEWHEEL B-88, MONOLITH-D, COMPUBEAT-78, or TUBE STACK-59 into your Studio & Rack!")
+                                .size(12.5),
+                        );
+                    });
+                }
+            }
+        }
+
+        // Apply integrated keyboard play/recording + clicked step toggles + 1601 pitch edits back to Studio track
+        self.apply_hardware_keyboard_output(ctx, proj, active_tgt, kb_out, playing, cur_step);
+        let abs_step_idx = |local_i: usize| -> usize {
+            if active_tgt == RecordTarget::Core(TrackId::Tb303) {
+                local_i.min(63)
+            } else {
+                (page_start + local_i).min(63)
+            }
+        };
+        if let Some((st_i, note_val)) = step_note_set {
+            let abs_i = abs_step_idx(st_i);
+            let pat = proj.current_pattern_mut();
+            match active_tgt {
+                RecordTarget::Core(tr) if tr != TrackId::Drums => {
+                    if let Some(seq) = pat.melodic_mut(tr) {
+                        seq.steps[abs_i].note = note_val;
+                        seq.steps[abs_i].active = true;
+                    }
+                }
+                RecordTarget::Extra(ei) => {
+                    if let Some(seq) = pat.extra_seqs.get_mut(ei) {
+                        seq.steps[abs_i].note = note_val;
+                        seq.steps[abs_i].active = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(st_i) = step_toggle {
+            let abs_i = abs_step_idx(st_i);
+            let root_note = proj.root_note;
+            let edit_lane = proj.drums.cr78.selected_edit_voice.min(7);
+            let pat = proj.current_pattern_mut();
+            match active_tgt {
+                RecordTarget::Core(TrackId::Drums) => {
+                    let st = &mut pat.drums.lanes[edit_lane].steps[abs_i];
+                    st.active = !st.active;
+                }
+                RecordTarget::Core(tr) => {
+                    if let Some(seq) = pat.melodic_mut(tr) {
+                        seq.steps[abs_i].active = !seq.steps[abs_i].active;
+                    }
+                }
+                RecordTarget::Extra(ei) => {
+                    if let Some(seq) = pat.extra_seqs.get_mut(ei) {
+                        let st = &mut seq.steps[abs_i];
+                        st.active = !st.active;
+                        if st.active && st.note == 0 {
+                            st.note = 60 + (root_note % 12);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(st_i) = step_accent_toggle {
+            let abs_i = abs_step_idx(st_i);
+            let edit_lane = proj.drums.cr78.selected_edit_voice.min(7);
+            let pat = proj.current_pattern_mut();
+            if active_tgt == RecordTarget::Core(TrackId::Drums) {
+                let st = &mut pat.drums.lanes[edit_lane].steps[abs_i];
+                st.accent = !st.accent;
+                if st.accent {
+                    st.active = true;
+                }
+            } else if active_tgt == RecordTarget::Core(TrackId::Tb303) {
+                let st = &mut pat.tb303.steps[abs_i];
+                st.accent = !st.accent;
+                if st.accent {
+                    st.active = true;
+                }
+            }
+        }
+        if let Some(st_i) = step_slide_toggle {
+            let abs_i = abs_step_idx(st_i);
+            let pat = proj.current_pattern_mut();
+            if active_tgt == RecordTarget::Core(TrackId::Tb303) {
+                let st = &mut pat.tb303.steps[abs_i];
+                st.slide = !st.slide;
+                if st.slide {
+                    st.active = true;
+                }
+            }
+        }
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn engine_selector_controls(
     ui: &mut egui::Ui,
     engine: &mut SynthEngine,
@@ -7363,6 +9654,9 @@ fn engine_selector_controls(
     morph: &mut f32,
     phaser_mix: &mut f32,
     amp_cab: &mut f32,
+    leslie_mix: &mut f32,
+    leslie_speed: &mut LeslieSpeed,
+    organ: &mut OrganParams,
     id: &str,
     tc: Color32,
 ) {
@@ -7373,6 +9667,8 @@ fn engine_selector_controls(
                 *engine = e;
                 if e == SynthEngine::PhilharmoniaD50 {
                     preload_philharmonia_bank_async(*bank);
+                } else if e == SynthEngine::HammondOrgan {
+                    *organ = OrganParams::from_bank(*bank);
                 }
             }
         }
@@ -7387,27 +9683,57 @@ fn engine_selector_controls(
                 .selected_text(banks[cur])
                 .show_ui(ui, |ui| {
                     for (bi, &bname) in banks.iter().enumerate() {
-                        if ui.selectable_value(bank, bi as u8, bname).clicked()
-                            && *engine == SynthEngine::PhilharmoniaD50
-                        {
-                            preload_philharmonia_bank_async(bi as u8);
+                        if ui.selectable_value(bank, bi as u8, bname).clicked() {
+                            if *engine == SynthEngine::PhilharmoniaD50 {
+                                preload_philharmonia_bank_async(bi as u8);
+                            } else if *engine == SynthEngine::HammondOrgan {
+                                *organ = OrganParams::from_bank(bi as u8);
+                            }
                         }
                     }
                 });
         });
-        let morph_lbl = if *engine == SynthEngine::PhilharmoniaD50 {
-            "D-50 Synth Blend"
+        if *engine == SynthEngine::HammondOrgan {
+            ui.add(egui::Slider::new(&mut organ.perc_level, 0.0..=1.0).text("Perc Lvl"));
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut organ.perc_third, "3rd Harm");
+                ui.checkbox(&mut organ.perc_fast, "Fast Perc");
+            });
+            ui.add(egui::Slider::new(&mut organ.key_click, 0.0..=1.0).text("Key Click"));
+            ui.add(egui::Slider::new(&mut organ.vibrato_chorus, 0.0..=1.0).text("C3 Chorus"));
         } else {
-            "Morph / Tone"
-        };
-        ui.add(egui::Slider::new(morph, 0.0..=1.0).text(morph_lbl));
+            let morph_lbl = match *engine {
+                SynthEngine::PhilharmoniaD50 => "D-50 Synth Blend",
+                SynthEngine::CompuRhythm => "Rate / Punch",
+                _ => "Morph / Tone",
+            };
+            ui.add(egui::Slider::new(morph, 0.0..=1.0).text(morph_lbl));
+        }
+        if *engine == SynthEngine::CompuRhythm {
+            ui.label(
+                RichText::new("Keys C..B trigger CR-78/Hammond kit voices or auto-rhythm patterns")
+                    .size(10.5)
+                    .weak(),
+            );
+        }
     }
     ui.add(egui::Slider::new(phaser_mix, 0.0..=1.0).text("Stereo Phaser"));
     ui.add(egui::Slider::new(amp_cab, 0.0..=1.0).text("Tube Amp / Cab"));
+    ui.add(egui::Slider::new(leslie_mix, 0.0..=1.0).text("Leslie Rotary"));
+    if *leslie_mix > 0.01 || *engine == SynthEngine::HammondOrgan {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Rotor:");
+            for &sp in &LeslieSpeed::ALL {
+                ui.selectable_value(leslie_speed, sp, sp.short_name());
+            }
+        });
+    }
     ui.separator();
 }
 
 fn moog_controls(ui: &mut egui::Ui, m: &mut crate::model::MoogParams, id: &str, tc: Color32) {
+    let prev_eng = m.engine;
+    let prev_bank = m.engine_bank;
     engine_selector_controls(
         ui,
         &mut m.engine,
@@ -7415,14 +9741,27 @@ fn moog_controls(ui: &mut egui::Ui, m: &mut crate::model::MoogParams, id: &str, 
         &mut m.engine_morph,
         &mut m.phaser_mix,
         &mut m.amp_cab,
+        &mut m.leslie_mix,
+        &mut m.leslie_speed,
+        &mut m.organ,
         id,
         tc,
     );
+    if m.engine == SynthEngine::Arp2600 && (prev_eng != SynthEngine::Arp2600 || m.engine_bank != prev_bank) {
+        m.arp2600 = Arp2600Params::from_bank(m.engine_bank);
+    }
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut m.poly_mode, "Polyphonic");
         ui.add(egui::Slider::new(&mut m.glide, 0.0..=0.6).text("Glide"));
     });
 
+    if m.engine == SynthEngine::Arp2600 {
+        ui.label(
+            RichText::new("ARP 2600 Semi-Modular engine active — open Rack tab for full Patchbay & Sequencer 1601")
+                .size(10.5)
+                .weak(),
+        );
+    }
     if m.engine == SynthEngine::Analog {
         ui.separator();
         ui.label(RichText::new("OSCILLATORS & CP3 MIXER").strong().size(11.5).color(tc));
@@ -7500,9 +9839,19 @@ fn monologue_controls(ui: &mut egui::Ui, m: &mut crate::model::MonologueParams, 
         &mut m.engine_morph,
         &mut m.phaser_mix,
         &mut m.amp_cab,
+        &mut m.leslie_mix,
+        &mut m.leslie_speed,
+        &mut m.organ,
         "monologue",
         tc,
     );
+    if m.engine == SynthEngine::Arp2600 {
+        ui.label(
+            RichText::new("ARP 2600 Semi-Modular engine active — open Rack tab for full Patchbay & Sequencer 1601")
+                .size(10.5)
+                .weak(),
+        );
+    }
     if m.engine == SynthEngine::Analog {
         ui.label(RichText::new("VCO 1 & VCO 2 (SYNC / RING)").strong().size(11.5).color(tc));
         ui.horizontal_wrapped(|ui| {
@@ -8180,6 +10529,96 @@ mod ui_layout_tests {
                 );
             }
             app.show_preset_browser = false;
+
+            // 11. Procedural Play Active in Studio
+            app.tab = StudioTab::Studio;
+            app.selected_track = TrackId::MoogPad;
+            {
+                let mut g = app.engine.project.lock().unwrap();
+                g.party_mode = false;
+                g.procedural_mode = true;
+                apply_voice_preset(&mut g, TrackId::MoogPad, 31); // Hammond B-3 Gospel
+            }
+            app.proc_state.last_short_action =
+                "AI: spun Organ Leslie -> Fast (Tremolo)".into();
+            assert_no_overlap_or_overflow(&ctx, &mut app, "Studio-ProceduralPlay-Active", w, h);
+
+            // 12. Sound Lab: Hammond B-3 + Leslie & CompuRhythm
+            app.tab = StudioTab::SoundLab;
+            app.selected_track = TrackId::MoogPad;
+            {
+                let mut g = app.engine.project.lock().unwrap();
+                g.procedural_mode = false;
+                apply_voice_preset(&mut g, TrackId::MoogPad, 30);
+            }
+            assert_no_overlap_or_overflow(&ctx, &mut app, "Tab-SoundLab-HammondOrgan", w, h);
+            {
+                let mut g = app.engine.project.lock().unwrap();
+                apply_voice_preset(&mut g, TrackId::MoogPad, 34);
+            }
+            assert_no_overlap_or_overflow(&ctx, &mut app, "Tab-SoundLab-CompuRhythm", w, h);
+
+            // 13. Hardware Rack Tab Faceplates (PATCH-2600, Browser Drawer, Tonewheel B-88, TR-808, TR-909, LinnDrum, CR-78, TB-303, GuitarAmp, Monolith-D)
+            app.tab = StudioTab::Rack;
+            app.selected_extra = None;
+            app.rack_browser_open = false;
+            let proj_arc = app.engine.project.clone();
+            {
+                let mut g = proj_arc.lock().unwrap();
+                app.load_rack_instrument(&ctx, &mut g, HardwarePanelKind::Patch2600);
+            }
+            assert_no_overlap_or_overflow(&ctx, &mut app, "Tab-Rack-Patch2600", w, h);
+
+            app.rack_browser_open = true;
+            assert_no_overlap_or_overflow(&ctx, &mut app, "Tab-Rack-Patch2600-BrowserOpen", w, h);
+            app.rack_browser_open = false;
+
+            {
+                let mut g = proj_arc.lock().unwrap();
+                app.load_rack_instrument(&ctx, &mut g, HardwarePanelKind::CompuBeat78);
+            }
+            assert_no_overlap_or_overflow(&ctx, &mut app, "Tab-Rack-ExtraCompuBeat78", w, h);
+
+            {
+                let mut g = proj_arc.lock().unwrap();
+                app.load_rack_instrument(&ctx, &mut g, HardwarePanelKind::GuitarAmp);
+            }
+            assert_no_overlap_or_overflow(&ctx, &mut app, "Tab-Rack-GuitarAmp", w, h);
+
+            app.selected_extra = None;
+            app.selected_track = TrackId::MoogPad;
+            {
+                let mut g = app.engine.project.lock().unwrap();
+                apply_voice_preset(&mut g, TrackId::MoogPad, 30);
+            }
+            assert_no_overlap_or_overflow(&ctx, &mut app, "Tab-Rack-TonewheelB88", w, h);
+
+            app.selected_track = TrackId::Drums;
+            for &(mdl, tag) in &[
+                (DrumModel::Tr808, "Tab-Rack-TR808"),
+                (DrumModel::Tr909, "Tab-Rack-TR909"),
+                (DrumModel::Linn80s, "Tab-Rack-LinnDrum"),
+                (DrumModel::Cr78, "Tab-Rack-CR78"),
+            ] {
+                {
+                    let mut g = app.engine.project.lock().unwrap();
+                    g.drums.set_all_model(mdl);
+                }
+                assert_no_overlap_or_overflow(&ctx, &mut app, tag, w, h);
+            }
+
+            app.selected_track = TrackId::Tb303;
+            assert_no_overlap_or_overflow(&ctx, &mut app, "Tab-Rack-TB303", w, h);
+
+            app.selected_track = TrackId::Moog;
+            {
+                let mut g = app.engine.project.lock().unwrap();
+                apply_voice_preset(&mut g, TrackId::Moog, 0);
+            }
+            assert_no_overlap_or_overflow(&ctx, &mut app, "Tab-Rack-MonolithD", w, h);
+            app.rack_perform_open = true;
+            assert_no_overlap_or_overflow(&ctx, &mut app, "Tab-Rack-LiveJam", w, h);
+            app.rack_perform_open = false;
         }
 
         // Tall viewport regression check: verify below-the-fold Vibe Macros ("Warmth", "Glitch", "Master")
@@ -8551,6 +10990,342 @@ mod ui_layout_tests {
         app.handle_midi(&ctx, &mut proj, &pads, false, 0);
         assert!((app.midi_bend_val - 0.5).abs() < 1e-4);
         assert!((app.midi_aftertouch_val - 0.8).abs() < 1e-4);
+    }
+
+    #[test]
+    fn rack_loaded_instrument_syncs_studio_track_solo_and_loop_recording() {
+        let ctx = egui::Context::default();
+        let mut app = FunKeySynthApp::new_for_test(&ctx);
+        let mut proj = Project::default();
+
+        // Load PATCH-2600 into Rack -> adds Studio Track #7 with empty loop ready for live play/rec
+        let idx = app
+            .load_rack_instrument(&ctx, &mut proj, HardwarePanelKind::Patch2600)
+            .expect("should load PATCH-2600");
+        assert_eq!(idx, 0);
+        assert_eq!(proj.extra_tracks.len(), 1);
+        assert_eq!(proj.extra_tracks[0].panel, HardwarePanelKind::Patch2600);
+        assert_eq!(proj.extra_tracks[0].synth.engine, SynthEngine::Arp2600);
+        assert_eq!(proj.extra_tracks[0].name, "PATCH-2600");
+        assert!(proj.current_pattern().extra_seqs[0]
+            .steps
+            .iter()
+            .all(|s| !s.active));
+        assert_eq!(app.active_target(&proj), RecordTarget::Extra(0));
+
+        // Verify HOLD / LATCH toggles a sustained note on and releases cleanly when HOLD is turned off
+        app.apply_hardware_keyboard_output(
+            &ctx,
+            &mut proj,
+            RecordTarget::Extra(0),
+            crate::panel_ui::HardwareKeyboardOutput {
+                toggle_hold: true,
+                ..Default::default()
+            },
+            false,
+            0,
+        );
+        assert!(app.rack_hold_latch);
+        app.apply_hardware_keyboard_output(
+            &ctx,
+            &mut proj,
+            RecordTarget::Extra(0),
+            crate::panel_ui::HardwareKeyboardOutput {
+                clicked_midi: Some(60),
+                ..Default::default()
+            },
+            false,
+            0,
+        );
+        assert_eq!(app.rack_latched_notes, vec![(RecordTarget::Extra(0), 60)]);
+        app.apply_hardware_keyboard_output(
+            &ctx,
+            &mut proj,
+            RecordTarget::Extra(0),
+            crate::panel_ui::HardwareKeyboardOutput {
+                toggle_hold: true,
+                ..Default::default()
+            },
+            false,
+            0,
+        );
+        assert!(!app.rack_hold_latch);
+        assert!(app.rack_latched_notes.is_empty());
+
+        // Toggle Solo & arm Loop REC on that Studio/Rack track, then record a note via integrated keyboard path
+        proj.extra_tracks[0].solo = true;
+        app.rec_replace = true;
+        app.toggle_arm_record(&ctx, &mut proj, RecordTarget::Extra(0));
+        let held = app.play_and_record_note_down(
+            &ctx,
+            &mut proj,
+            RecordTarget::Extra(0),
+            62,
+            0.90,
+            false,
+            0,
+        );
+        app.release_held_note(&ctx, &mut proj, held, false);
+
+        let st0 = &proj.current_pattern().extra_seqs[0].steps[0];
+        assert!(st0.active, "Recorded note must appear on Extra track loop");
+        assert_eq!(st0.note, 62);
+        assert!(proj.extra_tracks[0].solo);
+
+        // Unloading Rack instrument removes both ExtraTrack and ExtraSeq and clears arm/selection cleanly
+        app.remove_extra_track(&mut proj, 0);
+        assert!(proj.extra_tracks.is_empty());
+        assert!(proj.current_pattern().extra_seqs.is_empty());
+        assert_eq!(app.selected_extra, None);
+        assert_eq!(app.armed_record, None);
+    }
+
+    #[test]
+    fn midi_lock_routes_keystep_to_rack_extra_track_while_editing_drums() {
+        let ctx = egui::Context::default();
+        let mut app = FunKeySynthApp::new_for_test(&ctx);
+        let mut proj = Project::default();
+        let pads = build_auto_chord_pads(proj.root_note, proj.scale);
+
+        assert_eq!(app.midi.channel_filter.load(Ordering::Relaxed), 0);
+        app.midi.channel_filter.store(2, Ordering::Relaxed);
+        assert_eq!(app.midi.channel_filter.load(Ordering::Relaxed), 2);
+
+        app.load_rack_instrument(&ctx, &mut proj, HardwarePanelKind::Patch2600);
+        app.midi_lock_target = Some(RecordTarget::Extra(0));
+        // Switch UI selection back to Core Drums (so user can tweak 808/909 drums while jamming)
+        app.selected_extra = None;
+        app.selected_track = TrackId::Drums;
+        assert_eq!(app.resolved_midi_target(&proj), RecordTarget::Extra(0));
+
+        // Map CC74 -> TrackCutoff and push KeyStep NoteOn + CC + NoteOff
+        proj.midi.cc_mappings.push(MidiCcMapping {
+            cc: 74,
+            target: MidiCcTarget::TrackCutoff,
+        });
+        app.midi.push_test_msg(MidiMsg::NoteOn {
+            note: 55,
+            velocity: 0.90,
+        });
+        app.midi.push_test_msg(MidiMsg::Cc { cc: 74, value: 0.85 });
+        app.handle_midi(&ctx, &mut proj, &pads, true, 0);
+
+        assert_eq!(app.held_midi_notes.len(), 1);
+        assert_eq!(
+            app.held_midi_notes[0],
+            (55, HeldNote::Melodic(RecordTarget::Extra(0), 55))
+        );
+        assert!(
+            proj.extra_tracks[0].synth.cutoff > 5000.0,
+            "Locked ExtraTrack cutoff should respond to MIDI CC74 while viewing Drums"
+        );
+
+        app.midi.push_test_msg(MidiMsg::NoteOff { note: 55 });
+        app.handle_midi(&ctx, &mut proj, &pads, true, 2);
+        assert!(app.held_midi_notes.is_empty());
+    }
+
+    #[test]
+    fn rack_bar_page_edits_steps_beyond_16_with_studio_parity() {
+        let ctx = egui::Context::default();
+        let mut app = FunKeySynthApp::new_for_test(&ctx);
+        {
+            let mut g = app.engine.project.lock().unwrap();
+            g.current_pattern_mut().drums.set_all_step_counts(StepCount::Steps32, false);
+            g.current_pattern_mut().set_all_step_counts(StepCount::Steps32);
+        }
+        {
+            let mut g = app.engine.project.lock().unwrap().clone();
+            app.load_rack_instrument(&ctx, &mut g, HardwarePanelKind::MonolithD);
+            assert_eq!(
+                g.current_pattern().extra_seqs[0].step_count,
+                StepCount::Steps32,
+                "Newly loaded Rack instrument must inherit 32-step length from active Studio pattern"
+            );
+            *app.engine.project.lock().unwrap() = g;
+        }
+
+        // Switch to Rack Bar 2 (steps 17..32) and verify Studio/Rack parity renders steps 17..32 and edits index >= 16
+        app.tab = StudioTab::Rack;
+        app.bar_page = 1;
+        app.follow_playhead = false;
+        let boxes = assert_no_overlap_or_overflow(&ctx, &mut app, "Rack-Bar2", 1440.0, 900.0);
+        assert_eq!(app.bar_page, 1);
+        assert!(
+            boxes.iter().any(|(t, _)| t.contains("LOOP STEPS 17-32")),
+            "Rack must display Bar 2 header LOOP STEPS 17-32"
+        );
+        let (_, step21_rect) = boxes
+            .iter()
+            .find(|(t, _)| t == "21")
+            .expect("Expected step label '21' on Rack Bar 2");
+        let click_pos = step21_rect.center();
+
+        let step_20_before = app.engine.project.lock().unwrap().current_pattern().extra_seqs[0].steps[20].active;
+        let press = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+            events: vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(press, |c| app.render_ui(c));
+        let release = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+            events: vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(release, |c| app.render_ui(c));
+        let step_20_after = app.engine.project.lock().unwrap().current_pattern().extra_seqs[0].steps[20].active;
+        assert_ne!(
+            step_20_after, step_20_before,
+            "Clicking step 21 in Rack Bar 2 must toggle step index 20 in the shared pattern"
+        );
+    }
+
+    #[test]
+    fn live_jam_stutter_divisions_tape_start_scratch_and_reverse_buttons_work() {
+        let ctx = egui::Context::default();
+        let mut app = FunKeySynthApp::new_for_test(&ctx);
+        app.tab = StudioTab::Rack;
+
+        // Rack opens with Live Jam visible by default
+        let boxes = assert_no_overlap_or_overflow(&ctx, &mut app, "Rack-LiveJam-Default", 1440.0, 900.0);
+        for expected in ["STUTTER 1/8", "1/4", "1/8T", "1/16", "1/32", "1/64", "TAPE START", "TAPE STOP", "SCRATCH", "REVERSE"] {
+            assert!(
+                boxes.iter().any(|(t, _)| t == expected),
+                "Expected Live Jam button '{expected}' to be visible in Rack"
+            );
+        }
+
+        // Click '1/32' stutter division pill -> updates project stutter_div & button label
+        let (_, div32_rect) = boxes
+            .iter()
+            .find(|(t, _)| t == "1/32")
+            .expect("Expected '1/32' stutter pill");
+        let pos32 = div32_rect.center();
+        let mut sim_t = 0.05_f64;
+        for pressed in [true, false] {
+            sim_t += 0.02;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                time: Some(sim_t),
+                events: vec![
+                    egui::Event::PointerMoved(pos32),
+                    egui::Event::PointerButton {
+                        pos: pos32,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |c| app.render_ui(c));
+        }
+        assert_eq!(
+            app.engine.project.lock().unwrap().fx.stutter_div,
+            StutterDivision::ThirtySecond
+        );
+
+        let ctx2 = egui::Context::default();
+        app.settings.apply_to_egui(&ctx2);
+        let boxes_after = assert_no_overlap_or_overflow(&ctx2, &mut app, "Rack-LiveJam-1_32", 1440.0, 900.0);
+        assert!(boxes_after.iter().any(|(t, _)| t == "STUTTER 1/32"));
+
+        // Hold & release 'SCRATCH' and 'REVERSE' momentary buttons
+        for (lbl, flag) in [
+            ("SCRATCH", app.engine.scratch_live.clone()),
+            ("REVERSE", app.engine.reverse_live.clone()),
+        ] {
+            let (_, btn_r) = boxes_after
+                .iter()
+                .find(|(t, _)| t == lbl)
+                .unwrap_or_else(|| panic!("Expected '{lbl}' button"));
+            let p = btn_r.center();
+            sim_t += 0.02;
+            let _ = ctx2.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                    time: Some(sim_t),
+                    events: vec![
+                        egui::Event::PointerMoved(p),
+                        egui::Event::PointerButton {
+                            pos: p,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |c| app.render_ui(c),
+            );
+            assert!(flag.load(Ordering::Relaxed), "Holding {lbl} must assert engine atomic flag");
+            sim_t += 0.02;
+            let _ = ctx2.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                    time: Some(sim_t),
+                    events: vec![
+                        egui::Event::PointerMoved(p),
+                        egui::Event::PointerButton {
+                            pos: p,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |c| app.render_ui(c),
+            );
+            assert!(!flag.load(Ordering::Relaxed), "Releasing {lbl} must clear engine atomic flag");
+        }
+
+        // Click 'TAPE START' while stopped -> starts transport playing
+        assert!(!app.engine.playing.load(Ordering::Relaxed));
+        let (_, tstart_rect) = boxes_after
+            .iter()
+            .find(|(t, _)| t == "TAPE START")
+            .expect("Expected 'TAPE START' button");
+        let pos_ts = tstart_rect.center();
+        for pressed in [true, false] {
+            sim_t += 0.02;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                time: Some(sim_t),
+                events: vec![
+                    egui::Event::PointerMoved(pos_ts),
+                    egui::Event::PointerButton {
+                        pos: pos_ts,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = ctx2.run(raw, |c| app.render_ui(c));
+        }
+        assert!(
+            app.engine.playing.load(Ordering::Relaxed),
+            "Clicking TAPE START when stopped should start playback with motor spin-up"
+        );
     }
 }
 

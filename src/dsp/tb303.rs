@@ -153,11 +153,11 @@ impl Tb303Synth {
             self.current_midi = self.target_midi;
         }
 
-        // Smooth ~2ms analog VCA attack + decay
+        // Smooth ~2ms analog VCA attack + musical sustain when held (never fades out mid-hold)
         self.vca_attack_env += one_pole_coeff(220.0, sr) * (1.0 - self.vca_attack_env);
         if self.held {
-            let hold_decay = (-1.0 / (1.8 * sr)).exp();
-            self.vca_env *= hold_decay;
+            let hold_decay = (-1.0 / (0.65 * sr)).exp();
+            self.vca_env = 0.78 + (self.vca_env - 0.78) * hold_decay;
         } else {
             let rel_decay = (-1.0 / (0.018 * sr)).exp();
             self.vca_env *= rel_decay;

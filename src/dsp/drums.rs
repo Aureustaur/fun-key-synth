@@ -773,7 +773,14 @@ impl DrumMachine {
         flam: bool,
         kit: &DrumKitParams,
     ) {
-        let vel = (velocity * (1.0 + if accent { kit.accent_level * 0.45 } else { 0.0 }))
+        let bal = kit.cr78.balance.clamp(-1.0, 1.0);
+        let bal_scale = match voice {
+            DrumVoiceId::Kick | DrumVoiceId::Tom => {
+                (1.0 - bal.max(0.0) * 0.78) * (1.0 + (-bal).max(0.0) * 0.22)
+            }
+            _ => (1.0 - (-bal).max(0.0) * 0.78) * (1.0 + bal.max(0.0) * 0.22),
+        };
+        let vel = (velocity * bal_scale * (1.0 + if accent { kit.accent_level * 0.45 } else { 0.0 }))
             .clamp(0.05, 1.4);
         self.trigger_immediate(voice, vel);
         if flam {
@@ -948,6 +955,8 @@ impl DrumMachine {
                     DrumModel::Acoustic => 0.32 + vp.decay * 0.24,
                     DrumModel::Linn80s => 0.28 + vp.decay * 0.22,
                     DrumModel::Tr808 => 0.18 + vp.decay * 0.14,
+                    DrumModel::Cr78 => 0.12 + vp.decay * 0.10,
+                    DrumModel::HammondDrums => 0.20 + vp.decay * 0.14,
                 };
                 room_in_l += sl * room_send;
                 room_in_r += sr_v * room_send;
@@ -1171,6 +1180,26 @@ impl DrumMachine {
                     1.38 + vp.tone * 0.65,
                     0.38 + vp.snappy * 0.48,
                 ),
+                DrumModel::Cr78 => (
+                    56.0 * tune_mult,
+                    76.0 * tune_mult,
+                    22.0 * tune_mult,
+                    0.065 + vp.decay * 0.14,
+                    0.0055,
+                    0.014 + vp.tone * 0.006,
+                    1.22 + vp.tone * 0.48,
+                    0.18 + vp.snappy * 0.20,
+                ),
+                DrumModel::HammondDrums => (
+                    67.0 * tune_mult,
+                    68.0 * tune_mult,
+                    18.0 * tune_mult,
+                    0.075 + vp.decay * 0.16,
+                    0.0065,
+                    0.015 + vp.tone * 0.006,
+                    1.15 + vp.tone * 0.40,
+                    0.14 + vp.snappy * 0.18,
+                ),
             };
 
         let freq = base_hz + punch_hz * self.kick_punch_env + body_sweep_hz * self.kick_pitch_env;
@@ -1240,6 +1269,22 @@ impl DrumMachine {
                 0.115 + vp.decay * 0.26,
                 800.0,
                 9600.0 + vel_tone * 6800.0,
+            ),
+            DrumModel::Cr78 => (
+                198.0 * tune_mult,
+                0.048 + vp.decay * 0.06,
+                0.018,
+                0.042 + vp.decay * 0.09,
+                1650.0,
+                5800.0 + vel_tone * 4600.0,
+            ),
+            DrumModel::HammondDrums => (
+                205.0 * tune_mult,
+                0.042 + vp.decay * 0.055,
+                0.016,
+                0.065 + vp.decay * 0.12,
+                1850.0,
+                6200.0 + vel_tone * 4200.0,
             ),
         };
         let pitch_bend = 1.0 + 0.16 * self.snare_pitch_env;
@@ -1312,6 +1357,8 @@ impl DrumMachine {
             DrumModel::Acoustic => 0.80,
             DrumModel::Linn80s => 0.75,
             DrumModel::Tr808 => 0.74,
+            DrumModel::Cr78 => 0.68,
+            DrumModel::HammondDrums => 0.42,
         };
         let body_w = base_body_w + 0.08 * (self.snare_vel - 0.85).clamp(-0.3, 0.3);
         let center = body * body_w + crack;
@@ -1329,6 +1376,42 @@ impl DrumMachine {
         let sr = self.sample_rate;
         let t_ms = (self.clap_samples as f32 / sr) * 1000.0;
         self.clap_samples = self.clap_samples.saturating_add(1);
+
+        if vp.model == DrumModel::Cr78 {
+            // CR-78 Guiro / Tambourine notched rhythmic scrape
+            let dur_ms = 68.0 + vp.decay * 115.0;
+            let env = (-t_ms / (dur_ms * 0.42)).exp();
+            let teeth = (t_ms * 0.42).sin().max(0.0).powf(0.8);
+            let hp_a = one_pole_coeff(750.0, sr);
+            self.clap_hp += hp_a * (noise - self.clap_hp);
+            let src = noise - self.clap_hp;
+            let freq = 2250.0 + vp.tone * 1450.0;
+            let gl = self.clap_bp.process_bp(src, freq, 0.16) * teeth * env * 1.45;
+            let gr = self.clap_bp_r.process_bp(src, freq * 1.04, 0.16) * teeth * env * 1.45;
+            if t_ms > dur_ms && env < 0.002 {
+                self.clap_active = false;
+            }
+            return (soft_ceiling(gl, 1.15, 0.35), soft_ceiling(gr, 1.15, 0.35));
+        }
+
+        if vp.model == DrumModel::HammondDrums {
+            // Hammond Auto-Vari Woodblock (hollow double-harmonic resonant knock)
+            let tune_mult = 2.0_f32.powf(vp.tune.clamp(-12.0, 12.0) / 12.0);
+            let f1 = (820.0 + vp.tone * 280.0) * tune_mult;
+            let f2 = f1 * 2.02;
+            let t_s = self.clap_samples as f32 / sr;
+            let env = (-t_s / (0.016 + vp.decay * 0.028)).exp();
+            let knock = ((t_s * f1 * std::f32::consts::TAU).sin() * 0.72
+                + (t_s * f2 * std::f32::consts::TAU).sin() * 0.36)
+                * env
+                * 0.92;
+            let tick = self.clap_bp.process_bp(noise, f1 * 1.5, 0.18) * (-t_s / 0.003).exp() * 0.45;
+            if env < 0.001 {
+                self.clap_active = false;
+            }
+            let sig = soft_ceiling(knock + tick, 1.15, 0.35);
+            return (sig, sig);
+        }
 
         // Tight, snappy stereo multi-hand clap bursts (crisp hip-hop/club slap!)
         let burst_l = if t_ms < 6.2 {
@@ -1358,7 +1441,7 @@ impl DrumMachine {
             DrumModel::Tr808 => 0.032 + vp.decay * 0.095,
             DrumModel::Tr909 => 0.030 + vp.decay * 0.095,
             DrumModel::Acoustic => 0.036 + vp.decay * 0.11,
-            DrumModel::Linn80s => 0.034 + vp.decay * 0.105,
+            DrumModel::Linn80s | DrumModel::Cr78 | DrumModel::HammondDrums => 0.034 + vp.decay * 0.105,
         };
         if t_ms >= 21.5 {
             self.clap_tail_env *= (-1.0 / (tail_dec * sr)).exp();
@@ -1376,7 +1459,7 @@ impl DrumMachine {
             DrumModel::Tr808 => 1080.0 + vp.tone * 580.0,
             DrumModel::Tr909 => 1160.0 + vp.tone * 620.0,
             DrumModel::Acoustic => 1050.0 + vp.tone * 540.0,
-            DrumModel::Linn80s => 1120.0 + vp.tone * 560.0,
+            DrumModel::Linn80s | DrumModel::Cr78 | DrumModel::HammondDrums => 1120.0 + vp.tone * 560.0,
         };
         let filt_l = self.clap_bp.process_bp(wide_l, bp_freq, 0.24) * 1.45;
         let palm_l = self.clap_body.process_bp(wide_l, 590.0 + vp.tone * 80.0, 0.20) * 0.95;
@@ -1412,6 +1495,24 @@ impl DrumMachine {
                     self.cb_active = false;
                 }
                 soft_tanh(bp * (self.cb_fast_env * 0.7 + self.cb_env * 0.45) * 0.58)
+            }
+            DrumModel::Cr78 | DrumModel::HammondDrums => {
+                // Iconic resonant twin-T wooden clave (CR-78 / Hammond organ rhythm)
+                let base_f = if vp.model == DrumModel::Cr78 {
+                    2420.0 * tune_mult
+                } else {
+                    2120.0 * tune_mult
+                };
+                self.cb_p1 = (self.cb_p1 + base_f / sr).fract();
+                self.cb_p2 = (self.cb_p2 + (base_f * 0.502) / sr).fract();
+                let clave = (self.cb_p1 * TAU).sin() * 0.72 + (self.cb_p2 * TAU).sin() * 0.34;
+                let bp = self.cb_filter.process_bp(clave, base_f * (0.85 + vp.tone * 0.3), 0.14);
+                self.cb_fast_env *= (-1.0 / (0.008 * sr)).exp();
+                self.cb_env *= (-1.0 / ((0.016 + vp.decay * 0.035) * sr)).exp();
+                if self.cb_env < 0.0005 {
+                    self.cb_active = false;
+                }
+                soft_tanh(bp * (self.cb_fast_env * 0.5 + self.cb_env * 0.85) * 1.35)
             }
             DrumModel::Tr909 | DrumModel::Acoustic | DrumModel::Linn80s => {
                 let (f1, f2, f3, bp_base, dec_base) = match vp.model {
@@ -1481,6 +1582,17 @@ impl DrumMachine {
                 let hp2 = self.ch_hp2.process_hp(hp1, 5000.0 + vel_tone * 2000.0, 0.02);
                 (hp2 * self.ch_env * 2.25, air_noise * self.ch_env * 0.06)
             }
+            DrumModel::Cr78 => {
+                // CR-78 ultra-crisp short high-passed analog maraca
+                let hp1 = self.ch_hp1.process_hp(air_noise, 6400.0 + vel_tone * 2200.0, 0.04);
+                let env = self.ch_env * self.ch_env;
+                (hp1 * env * 1.95, air_noise * env * 0.22)
+            }
+            DrumModel::HammondDrums => {
+                // Soft analog shaker tick
+                let hp1 = self.ch_hp1.process_hp(air_noise, 4800.0 + vel_tone * 1800.0, 0.06);
+                (hp1 * self.ch_env * 1.45, air_noise * self.ch_env * 0.14)
+            }
         };
         self.ch_env *= (-1.0 / (dec * sr)).exp();
         if self.ch_env < 0.0005 {
@@ -1526,6 +1638,20 @@ impl DrumMachine {
                 let hp2 = self.oh_hp2.process_hp(hp1, 4500.0 + vel_tone * 1800.0, 0.02);
                 (hp2 * self.oh_env * 2.05, air_noise * self.oh_env * 0.08)
             }
+            DrumModel::Cr78 => {
+                // Classic CR-78 Metal Beat shimmering ring-modulated metallic noise sizzle (18.5 Hz AM)
+                let hp1 = self.oh_hp1.process_hp(metal_808 * 0.72 + air_noise * 0.42, 4600.0 + vel_tone * 2200.0, 0.05);
+                let phase_step = 18.5 * std::f32::consts::TAU / sr;
+                let shimmer = 0.64 + 0.36 * (self.oh_pcm_pos * phase_step).sin();
+                self.oh_pcm_pos += 1.0;
+                let m = hp1 * self.oh_env * shimmer * 1.78;
+                (m, air_noise * self.oh_env * 0.24)
+            }
+            DrumModel::HammondDrums => {
+                // Warm airy open brush hat
+                let hp1 = self.oh_hp1.process_hp(air_noise, 3900.0 + vel_tone * 1900.0, 0.08);
+                (hp1 * self.oh_env * 1.38, air_noise * self.oh_env * 0.18)
+            }
         };
         self.oh_env *= (-1.0 / (dec * sr)).exp();
         if self.oh_env < 0.0005 {
@@ -1540,12 +1666,18 @@ impl DrumMachine {
     #[inline]
     fn process_tom(&mut self, vp: &DrumVoiceParams) -> f32 {
         let sr = self.sample_rate;
-        let base_hz = 110.0 * 2.0_f32.powf(vp.tune.clamp(-12.0, 12.0) / 12.0);
+        let base_hz = match vp.model {
+            DrumModel::Cr78 => 210.0,
+            DrumModel::HammondDrums => 185.0,
+            _ => 110.0,
+        } * 2.0_f32.powf(vp.tune.clamp(-12.0, 12.0) / 12.0);
         let bend = match vp.model {
             DrumModel::Tr808 => 0.28,
             DrumModel::Tr909 => 0.38,
             DrumModel::Acoustic => 0.16,
             DrumModel::Linn80s => 0.32,
+            DrumModel::Cr78 => 0.34,
+            DrumModel::HammondDrums => 0.24,
         };
         let f1 = base_hz * (1.0 + bend * self.tom_pitch_env);
         self.tom_p1 = (self.tom_p1 + f1 / sr).fract();
@@ -1604,9 +1736,14 @@ impl DrumMachine {
                 let s = self.cym_side_lp * env_gain * 0.92;
                 (m, s)
             }
-            DrumModel::Tr808 => {
-                // Authentic TR-808 high-pass metallic sizzle resonator + stereo bronze plate shimmer (zero pitched comb!)
-                let mid_sizzle = self.cym_bp_mid.process_bp(metal_808, 3_250.0 + vel_tone * 950.0, 0.24)
+            DrumModel::Tr808 | DrumModel::Cr78 | DrumModel::HammondDrums => {
+                // Authentic TR-808 / CR-78 / Hammond high-pass metallic sizzle resonator + stereo bronze plate shimmer
+                let mid_hz = match vp.model {
+                    DrumModel::Cr78 => 3_650.0,
+                    DrumModel::HammondDrums => 2_950.0,
+                    _ => 3_250.0,
+                };
+                let mid_sizzle = self.cym_bp_mid.process_bp(metal_808, mid_hz + vel_tone * 950.0, 0.24)
                     * (self.cym_splash_env * 0.45 + self.cym_env * 0.75);
                 let hi_sizzle = self.cym_hp2.process_hp(
                     self.cym_hp1.process_hp(metal_808, 5_600.0, 0.02),
@@ -1614,9 +1751,9 @@ impl DrumMachine {
                     0.02,
                 ) * self.cym_env
                     * 1.25;
-                let bronze_tail = pcm_m * self.cym_env * 0.32;
+                let bronze_tail = pcm_m * self.cym_env * if vp.model == DrumModel::Tr808 { 0.32 } else { 0.16 };
                 let m = mid_sizzle * 0.58 + hi_sizzle * 0.78 + bronze_tail + air_noise * self.cym_splash_env * 0.12;
-                let s = pcm_s * self.cym_env * 0.48;
+                let s = pcm_s * self.cym_env * 0.42;
                 (m, s)
             }
         };

@@ -1,6 +1,6 @@
 use crate::{
     dsp::{
-        one_pole_coeff,
+        one_pole_coeff, read_ring_hermite,
         sampler::{generate_builtin_sample_stereo, VolcaSamplerBank},
         soundfont::discover_system_soundfonts,
         AnalogStereoChorus, Biquad, DrumMachine, MasterFx, MonologueSynth, MoogSynth, Sk1Sampler,
@@ -55,6 +55,17 @@ impl OutputScope {
     }
 }
 
+/// Character styles for live performance drum fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FillKind {
+    Auto,
+    SnareRoll,
+    TomRun,
+    HatStutter,
+    HalfBarBreak,
+    CrashImpact,
+}
+
 /// Live events sent from the UI (keyboard / pads / DJ buttons) to the audio engine.
 #[derive(Debug, Clone)]
 pub enum LiveEvent {
@@ -77,6 +88,8 @@ pub enum LiveEvent {
     TriggerBassDrop,
     TriggerGlobalFilterEnv,
     TriggerFill,
+    TriggerFillKind(FillKind),
+    QueuePatternSwap(Option<usize>),
     NextPartySection,
     NextPartySong,
     ReloadPartyRig,
@@ -120,6 +133,7 @@ pub enum LiveEvent {
     },
     QueueNextPartyVibe(Option<Vibe>),
     PrevPartySong,
+    TriggerTapeStart,
     SetMidiExpression {
         bend_semi: f32,
         aftertouch: f32,
@@ -158,6 +172,9 @@ pub struct EngineTelemetry {
     pub global_filter_env_level: f32,
     pub drop_phase: String,
     pub drop_progress: f32,
+    pub queued_pattern: Option<usize>,
+    pub active_fill_steps: usize,
+    pub tape_spinning_up: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1248,6 +1265,15 @@ struct Runtime {
     last_mono_note: Option<u8>,
     last_acid_note: Option<u8>,
     last_pad_notes: Vec<u8>,
+    // Live vs sequencer note ownership (guarantees live keys hold infinitely without getting cut by step gates)
+    live_held_moog: Vec<u8>,
+    live_held_pad: Vec<u8>,
+    live_held_mono: Vec<u8>,
+    live_held_acid: Vec<u8>,
+    live_held_sampler: Vec<u8>,
+    live_held_extra: [Vec<u8>; MAX_EXTRA_TRACKS],
+    seq_pad_notes: Vec<u8>,
+    seq_extra_notes: [Vec<u8>; MAX_EXTRA_TRACKS],
     // Sidechain ducking envelope
     sidechain_peak: f32,
     sidechain_env: f32,
@@ -1278,6 +1304,31 @@ struct Runtime {
     volca_ratchets: Vec<RatchetEvent>,
     pending_triggers: Vec<(f32, PendingTrigger)>,
     force_fill_steps: usize,
+    active_fill_kind: FillKind,
+    bass_cut: bool,
+    live_wash: bool,
+    wash_env: f32,
+    tape_stop: bool,
+    tape_speed: f32,
+    tape_read_pos: f32,
+    tape_start_phase: f32,
+    tape_start_catchup: f32,
+    scratch_live: bool,
+    scratch_was_active: bool,
+    scratch_mix: f32,
+    scratch_phase: f32,
+    scratch_anchor_del: f32,
+    scratch_fader: f32,
+    scratch_stroke: u32,
+    reverse_live: bool,
+    reverse_was_active: bool,
+    reverse_mix: f32,
+    reverse_del: f32,
+    tape_buf_l: Vec<f32>,
+    tape_buf_r: Vec<f32>,
+    tape_write_pos: usize,
+    queued_pattern: Option<usize>,
+    swapped_pattern_to: Option<usize>,
     // Live chord override
     live_chord_held: bool,
     live_slot: Option<ChordSlot>,
@@ -1388,6 +1439,14 @@ impl Runtime {
             last_mono_note: None,
             last_acid_note: None,
             last_pad_notes: Vec::with_capacity(8),
+            live_held_moog: Vec::with_capacity(8),
+            live_held_pad: Vec::with_capacity(8),
+            live_held_mono: Vec::with_capacity(4),
+            live_held_acid: Vec::with_capacity(4),
+            live_held_sampler: Vec::with_capacity(8),
+            live_held_extra: std::array::from_fn(|_| Vec::with_capacity(8)),
+            seq_pad_notes: Vec::with_capacity(8),
+            seq_extra_notes: std::array::from_fn(|_| Vec::with_capacity(8)),
             sidechain_peak: 0.0,
             sidechain_env: 0.0,
             sidechain_decay,
@@ -1418,6 +1477,31 @@ impl Runtime {
             volca_ratchets: Vec::with_capacity(16),
             pending_triggers: Vec::with_capacity(64),
             force_fill_steps: 0,
+            active_fill_kind: FillKind::Auto,
+            bass_cut: false,
+            live_wash: false,
+            wash_env: 0.0,
+            tape_stop: false,
+            tape_speed: 1.0,
+            tape_read_pos: 0.0,
+            tape_start_phase: 0.0,
+            tape_start_catchup: 0.0,
+            scratch_live: false,
+            scratch_was_active: false,
+            scratch_mix: 0.0,
+            scratch_phase: 0.0,
+            scratch_anchor_del: 0.0,
+            scratch_fader: 1.0,
+            scratch_stroke: 0,
+            reverse_live: false,
+            reverse_was_active: false,
+            reverse_mix: 0.0,
+            reverse_del: 6.0,
+            tape_buf_l: vec![0.0; ((sr * 4.5) as usize).max(8192)],
+            tape_buf_r: vec![0.0; ((sr * 4.5) as usize).max(8192)],
+            tape_write_pos: 4,
+            queued_pattern: None,
+            swapped_pattern_to: None,
             live_chord_held: false,
             live_slot: None,
             live_arp: LiveArpState::new(),
@@ -1793,29 +1877,36 @@ impl Runtime {
                 } else {
                     match track {
                         TrackId::Moog => {
+                            if !self.live_held_moog.contains(&note) {
+                                self.live_held_moog.push(note);
+                            }
                             self.moog.note_on(note, velocity, false, false, &p.moog);
-                            self.last_moog_note = Some(note);
-                            self.gate_moog = self.sr * 4.0;
                         }
                         TrackId::MoogPad => {
+                            if !self.live_held_pad.contains(&note) {
+                                self.live_held_pad.push(note);
+                            }
                             self.pad_moog
                                 .note_on(note, velocity, false, false, &p.moog_pad);
-                            self.gate_pad = self.sr * 4.0;
                         }
                         TrackId::Monologue => {
+                            if !self.live_held_mono.contains(&note) {
+                                self.live_held_mono.push(note);
+                            }
                             self.mono
                                 .note_on(note, velocity, false, false, &p.monologue);
-                            self.last_mono_note = Some(note);
-                            self.gate_mono = self.sr * 4.0;
                         }
                         TrackId::Tb303 => {
+                            if !self.live_held_acid.contains(&note) {
+                                self.live_held_acid.push(note);
+                            }
                             self.acid.note_on(note, velocity, false, false);
-                            self.last_acid_note = Some(note);
-                            self.gate_acid = self.sr * 4.0;
                         }
                         TrackId::Sampler => {
+                            if !self.live_held_sampler.contains(&note) {
+                                self.live_held_sampler.push(note);
+                            }
                             self.sampler.note_on(note, velocity, &p.sampler);
-                            self.gate_sampler = self.sr * 4.0;
                         }
                         TrackId::Drums => {
                             let lane = (note as usize) % 8;
@@ -1844,11 +1935,26 @@ impl Runtime {
                     }
                 } else {
                     match track {
-                        TrackId::Moog => self.moog.note_off(note),
-                        TrackId::MoogPad => self.pad_moog.note_off(note),
-                        TrackId::Monologue => self.mono.note_off(note),
-                        TrackId::Tb303 => self.acid.note_off(note),
-                        TrackId::Sampler => self.sampler.note_off(note),
+                        TrackId::Moog => {
+                            self.live_held_moog.retain(|&n| n != note);
+                            self.moog.note_off(note);
+                        }
+                        TrackId::MoogPad => {
+                            self.live_held_pad.retain(|&n| n != note);
+                            self.pad_moog.note_off(note);
+                        }
+                        TrackId::Monologue => {
+                            self.live_held_mono.retain(|&n| n != note);
+                            self.mono.note_off(note);
+                        }
+                        TrackId::Tb303 => {
+                            self.live_held_acid.retain(|&n| n != note);
+                            self.acid.note_off(note);
+                        }
+                        TrackId::Sampler => {
+                            self.live_held_sampler.retain(|&n| n != note);
+                            self.sampler.note_off(note);
+                        }
                         TrackId::Drums | TrackId::MidiOut => {}
                     }
                 }
@@ -1884,7 +1990,29 @@ impl Runtime {
             LiveEvent::TriggerGlobalFilterEnv => {
                 self.trigger_global_filter_env();
             }
-            LiveEvent::TriggerFill => self.force_fill_steps = 8,
+            LiveEvent::TriggerFill => {
+                self.active_fill_kind = FillKind::Auto;
+                self.force_fill_steps = 8;
+            }
+            LiveEvent::TriggerFillKind(kind) => {
+                self.active_fill_kind = kind;
+                if kind == FillKind::CrashImpact {
+                    self.drums.trigger(DrumVoiceId::Cymbal, 0.92, true, false, &p.drums);
+                    self.drums.trigger(DrumVoiceId::Kick, 0.95, true, false, &p.drums);
+                    self.force_fill_steps = 0;
+                } else {
+                    self.force_fill_steps = 8;
+                }
+            }
+            LiveEvent::QueuePatternSwap(pat_opt) => {
+                self.queued_pattern = pat_opt.map(|i| i.min(p.patterns.len().saturating_sub(1)));
+            }
+            LiveEvent::TriggerTapeStart => {
+                self.tape_start_phase = 0.0001;
+                self.tape_start_catchup = 0.0;
+                self.tape_read_pos = 2.0;
+                self.tape_speed = 0.04;
+            }
             LiveEvent::NextPartySection => {
                 let tmpl = PARTY_TEMPLATES[self.party_template_idx % PARTY_TEMPLATES.len()];
                 self.party_section_idx = (self.party_section_idx + 1) % tmpl.len();
@@ -2126,14 +2254,17 @@ impl Runtime {
                         self.live_arp.step_idx = 0;
                     }
                 } else if let (Some(synth), Some(tr)) = (self.extra_synths.get_mut(idx), p.extra_tracks.get(idx)) {
-                    synth.note_on(note, velocity, false, false, &tr.synth);
-                    if idx < MAX_EXTRA_TRACKS {
-                        self.extra_gates[idx] = self.sr * 4.0;
+                    if idx < MAX_EXTRA_TRACKS && !self.live_held_extra[idx].contains(&note) {
+                        self.live_held_extra[idx].push(note);
                     }
+                    synth.note_on(note, velocity, false, false, &tr.synth);
                 }
             }
             LiveEvent::ReleaseExtraNote { idx, note } => {
                 self.live_arp.held.retain(|&(n, _)| n != note);
+                if idx < MAX_EXTRA_TRACKS {
+                    self.live_held_extra[idx].retain(|&n| n != note);
+                }
                 if p.arp.enabled {
                     if !p.arp.latch {
                         self.live_arp.latched.retain(|&(n, _)| n != note);
@@ -2470,24 +2601,26 @@ impl Runtime {
     ) {
         match target {
             ArpTarget::Core(TrackId::Moog) => {
-                if motion.any_locked() {
-                    self.moog.set_motion_locks(motion);
-                } else {
-                    self.moog.clear_motion_locks();
-                }
-                if !slide {
-                    if let Some(prev) = self.last_moog_note.take() {
-                        self.moog.note_off(prev);
+                if self.live_held_moog.is_empty() {
+                    if motion.any_locked() {
+                        self.moog.set_motion_locks(motion);
+                    } else {
+                        self.moog.clear_motion_locks();
                     }
+                    if !slide {
+                        if let Some(prev) = self.last_moog_note.take() {
+                            self.moog.note_off(prev);
+                        }
+                    }
+                    let moog_p = if use_rig {
+                        self.party_rig.as_ref().map(|r| &r.moog).unwrap_or(&p.moog)
+                    } else {
+                        &p.moog
+                    };
+                    self.moog.note_on(note, vel, accent, slide, moog_p);
+                    self.last_moog_note = Some(note);
+                    self.gate_moog = gate_samples;
                 }
-                let moog_p = if use_rig {
-                    self.party_rig.as_ref().map(|r| &r.moog).unwrap_or(&p.moog)
-                } else {
-                    &p.moog
-                };
-                self.moog.note_on(note, vel, accent, slide, moog_p);
-                self.last_moog_note = Some(note);
-                self.gate_moog = gate_samples;
             }
             ArpTarget::ChordPad | ArpTarget::Core(TrackId::MoogPad) => {
                 if motion.any_locked() {
@@ -2495,7 +2628,11 @@ impl Runtime {
                 } else {
                     self.pad_moog.clear_motion_locks();
                 }
-                self.pad_moog.all_notes_off();
+                for n in self.seq_pad_notes.drain(..) {
+                    if !self.live_held_pad.contains(&n) {
+                        self.pad_moog.note_off(n);
+                    }
+                }
                 let pad_p = if use_rig {
                     self.party_rig.as_ref().map(|r| &r.moog_pad).unwrap_or(&p.moog_pad)
                 } else {
@@ -2509,43 +2646,49 @@ impl Runtime {
                     let notes = voice_led_chord_near(dj_root, slot, &self.last_pad_notes, 60);
                     self.last_pad_notes = notes.clone();
                     for n in notes {
+                        self.seq_pad_notes.push(n);
                         self.pad_moog.note_on(n, vel, accent, false, pad_p);
                     }
                 } else {
+                    self.seq_pad_notes.push(note);
                     self.pad_moog.note_on(note, vel, accent, false, pad_p);
                 }
                 self.gate_pad = gate_samples;
             }
             ArpTarget::Core(TrackId::Monologue) => {
-                let prev_note = self.last_mono_note.take();
-                self.last_mono_note = Some(note);
-                self.dispatch_mono_note(
-                    p,
-                    use_rig,
-                    note,
-                    prev_note,
-                    vel,
-                    accent,
-                    slide,
-                    motion,
-                    false,
-                    gate_samples,
-                );
+                if self.live_held_mono.is_empty() {
+                    let prev_note = self.last_mono_note.take();
+                    self.last_mono_note = Some(note);
+                    self.dispatch_mono_note(
+                        p,
+                        use_rig,
+                        note,
+                        prev_note,
+                        vel,
+                        accent,
+                        slide,
+                        motion,
+                        false,
+                        gate_samples,
+                    );
+                }
             }
             ArpTarget::Core(TrackId::Tb303) => {
-                if motion.any_locked() {
-                    self.acid.set_motion_locks(motion);
-                } else {
-                    self.acid.clear_motion_locks();
-                }
-                if !slide {
-                    if let Some(prev) = self.last_acid_note.take() {
-                        self.acid.note_off(prev);
+                if self.live_held_acid.is_empty() {
+                    if motion.any_locked() {
+                        self.acid.set_motion_locks(motion);
+                    } else {
+                        self.acid.clear_motion_locks();
                     }
+                    if !slide {
+                        if let Some(prev) = self.last_acid_note.take() {
+                            self.acid.note_off(prev);
+                        }
+                    }
+                    self.acid.note_on(note, vel, accent, slide);
+                    self.last_acid_note = Some(note);
+                    self.gate_acid = gate_samples;
                 }
-                self.acid.note_on(note, vel, accent, slide);
-                self.last_acid_note = Some(note);
-                self.gate_acid = gate_samples;
             }
             ArpTarget::Core(TrackId::Sampler) => {
                 if motion.any_locked() {
@@ -2564,24 +2707,32 @@ impl Runtime {
             ArpTarget::Extra(ei) if ei < p.extra_tracks.len().min(MAX_EXTRA_TRACKS) => {
                 let synth = &mut self.extra_synths[ei];
                 let tr = &p.extra_tracks[ei];
-                if motion.any_locked() {
-                    synth.set_motion_locks(motion);
-                } else {
-                    synth.clear_motion_locks();
-                }
-                synth.all_notes_off();
-                if chord != ChordType::Single {
-                    let slot = ChordSlot {
-                        offset: (note + 12 - (dj_root % 12)) % 12,
-                        chord,
-                    };
-                    for n in voice_led_chord(dj_root, slot, 60) {
-                        synth.note_on(n, vel, accent, false, &tr.synth);
+                if !(!tr.synth.poly_mode && !self.live_held_extra[ei].is_empty()) {
+                    if motion.any_locked() {
+                        synth.set_motion_locks(motion);
+                    } else {
+                        synth.clear_motion_locks();
                     }
-                } else {
-                    synth.note_on(note, vel, accent, false, &tr.synth);
+                    for n in self.seq_extra_notes[ei].drain(..) {
+                        if !self.live_held_extra[ei].contains(&n) {
+                            synth.note_off(n);
+                        }
+                    }
+                    if chord != ChordType::Single {
+                        let slot = ChordSlot {
+                            offset: (note + 12 - (dj_root % 12)) % 12,
+                            chord,
+                        };
+                        for n in voice_led_chord(dj_root, slot, 60) {
+                            self.seq_extra_notes[ei].push(n);
+                            synth.note_on(n, vel, accent, false, &tr.synth);
+                        }
+                    } else {
+                        self.seq_extra_notes[ei].push(note);
+                        synth.note_on(note, vel, accent, false, &tr.synth);
+                    }
+                    self.extra_gates[ei] = gate_samples;
                 }
-                self.extra_gates[ei] = gate_samples;
             }
             _ => {}
         }
@@ -2631,6 +2782,15 @@ impl Runtime {
         let mut song_vibe = p.vibe;
         let mut active_bpm = p.bpm;
         let mut sec_lead_bright = 0.75_f32;
+
+        if global % 16 == 0 {
+            if let Some(qp) = self.queued_pattern.take() {
+                let target_pat = qp.min(p.patterns.len().saturating_sub(1));
+                pat_idx = target_pat;
+                self.swapped_pattern_to = Some(target_pat);
+            }
+        }
+        telemetry.queued_pattern = self.queued_pattern;
 
         if p.party_mode {
             if self.last_base_vibe.is_some() && self.last_base_vibe != Some(p.vibe) {
@@ -3160,10 +3320,21 @@ impl Runtime {
             self.sec_track_target = [1.0; 6];
         }
 
+        if self.bass_cut {
+            section_mask &= !(0b000010 | 0b010000);
+            self.sec_track_target[1] = 0.0;
+            self.sec_track_target[4] = 0.0;
+        }
+        let half_bar_break_active =
+            self.force_fill_steps > 0 && self.active_fill_kind == FillKind::HalfBarBreak;
+        if half_bar_break_active {
+            section_mask &= !(0b000010 | 0b010000);
+        }
+
         // --- 1. DRUMS (bit 0) ---
         if !drum_cut && !drop_cut_drums_groove && !drop_in_gap && (section_mask & 0b000001) != 0 {
             // Refresh Auto-Beat cache if needed
-            let use_auto_beat = p.auto_beat_mode || p.party_mode;
+            let use_auto_beat = (p.auto_beat_mode && !p.procedural_mode) || p.party_mode;
             let beat_vibe = if p.party_mode { song_vibe } else { p.vibe };
             if use_auto_beat {
                 let energy = if p.party_mode {
@@ -3191,6 +3362,7 @@ impl Runtime {
                 0.0
             };
             let phase = global % 16;
+            if !half_bar_break_active {
             for lane in 0..8 {
                 let d_lane = &drum_seq.lanes[lane];
                 let d_len = d_lane.step_count.as_usize();
@@ -3294,6 +3466,7 @@ impl Runtime {
                     }
                 }
             }
+            }
 
             // Live Snare Build or Party Build snare roll!
             if snare_build || party_snare_roll {
@@ -3329,70 +3502,181 @@ impl Runtime {
 
             // Automatic or manual genre-aware turnaround Fill!
             if section_fill || self.force_fill_steps > 0 {
+                let manual_fill = self.force_fill_steps > 0;
+                let rem = self.force_fill_steps;
                 if self.force_fill_steps > 0 {
                     self.force_fill_steps -= 1;
                 }
-                if matches!(phase, 12 | 13 | 14 | 15) {
+                let kind = if manual_fill {
+                    self.active_fill_kind
+                } else {
+                    FillKind::Auto
+                };
+                if manual_fill || matches!(phase, 12 | 13 | 14 | 15) {
                     let drums_p = if use_rig {
                         self.party_rig.as_ref().map(|r| &r.drums).unwrap_or(&p.drums)
                     } else {
                         &p.drums
                     };
-                    match song_vibe {
-                        Vibe::Trap808 | Vibe::AtlantaTrap | Vibe::FutureBass | Vibe::Dubstep => {
-                            if phase == 14 || phase == 15 {
-                                let n = if phase == 14 { 3 } else { 2 };
+                    let idx_in_fill = 8usize.saturating_sub(rem).min(7);
+                    match kind {
+                        FillKind::SnareRoll => {
+                            let vel = (0.44 + idx_in_fill as f32 * 0.072).clamp(0.35, 0.96);
+                            self.drums.trigger(DrumVoiceId::Snare, vel, rem <= 2, false, drums_p);
+                            if rem <= 3 {
+                                self.ratchets.push(RatchetEvent {
+                                    lane: DrumVoiceId::Snare.index(),
+                                    samples_left: base_step_samples * 0.5,
+                                    vel: (vel + 0.06).min(0.98),
+                                    accent: rem == 1,
+                                    tune_offset: 0.0,
+                                });
+                            }
+                        }
+                        FillKind::TomRun => {
+                            const TOM_PITCHES: [i8; 8] = [7, 5, 4, 2, 0, -2, -4, -5];
+                            let pitch = TOM_PITCHES[idx_in_fill];
+                            let vel = (0.62 + idx_in_fill as f32 * 0.045).clamp(0.45, 0.96);
+                            trigger_drum_with_lock(
+                                &mut self.drums,
+                                drums_p,
+                                DrumVoiceId::Tom.index(),
+                                DrumVoiceId::Tom,
+                                vel,
+                                idx_in_fill >= 6,
+                                false,
+                                pitch,
+                                None,
+                            );
+                            if rem == 1 {
+                                self.drums.trigger(DrumVoiceId::Snare, 0.88, true, false, drums_p);
+                            }
+                        }
+                        FillKind::HatStutter => {
+                            if rem == 5 {
+                                self.drums.trigger(DrumVoiceId::OpenHat, 0.72, false, false, drums_p);
+                            } else if matches!(rem, 6 | 4 | 3 | 2 | 1) {
+                                let n = if rem <= 2 { 3 } else { 2 };
                                 let sub_len = base_step_samples / n as f32;
-                                self.drums
-                                    .trigger(DrumVoiceId::ClosedHat, 0.78, false, false, drums_p);
+                                self.drums.trigger(DrumVoiceId::ClosedHat, 0.78, rem <= 2, false, drums_p);
                                 for r in 1..n {
                                     self.ratchets.push(RatchetEvent {
                                         lane: DrumVoiceId::ClosedHat.index(),
                                         samples_left: sub_len * r as f32,
-                                        vel: (0.76 - r as f32 * 0.10).max(0.42),
+                                        vel: (0.76 - r as f32 * 0.12).max(0.38),
                                         accent: false,
                                         tune_offset: 0.0,
                                     });
                                 }
                             }
-                            if phase == 15 {
-                                self.drums
-                                    .trigger(DrumVoiceId::Snare, 0.78, true, false, drums_p);
+                            if rem == 1 {
+                                self.drums.trigger(DrumVoiceId::Snare, 0.84, true, false, drums_p);
+                                self.drums.trigger(DrumVoiceId::Clap, 0.78, true, false, drums_p);
                             }
                         }
-                        Vibe::BoomBap | Vibe::LofiChill | Vibe::NeoSoul | Vibe::LaWestCoast => {
-                            match phase {
-                                13 => self.drums.trigger(DrumVoiceId::Snare, 0.46, false, false, drums_p),
-                                14 => self.drums.trigger(DrumVoiceId::Kick, 0.68, false, false, drums_p),
-                                15 => self.drums.trigger(DrumVoiceId::Snare, 0.72, false, false, drums_p),
+                        FillKind::HalfBarBreak => {
+                            match rem {
+                                5 => self.drums.trigger(DrumVoiceId::CowbellRim, 0.56, false, false, drums_p),
+                                3 => self.drums.trigger(DrumVoiceId::Clap, 0.72, false, false, drums_p),
+                                2 => self.drums.trigger(DrumVoiceId::Snare, 0.74, false, false, drums_p),
+                                1 => {
+                                    self.drums.trigger(DrumVoiceId::Snare, 0.90, true, false, drums_p);
+                                    self.ratchets.push(RatchetEvent {
+                                        lane: DrumVoiceId::Snare.index(),
+                                        samples_left: base_step_samples * 0.5,
+                                        vel: 0.94,
+                                        accent: true,
+                                        tune_offset: 0.0,
+                                    });
+                                }
                                 _ => {}
                             }
                         }
-                        Vibe::DeepHouse
-                        | Vibe::DetroitTechno
-                        | Vibe::AcidClub
-                        | Vibe::AmbientDub
-                        | Vibe::UkGarage => {
-                            match phase {
-                                12 | 13 => self.drums.trigger(DrumVoiceId::CowbellRim, 0.55, false, false, drums_p),
-                                14 => self.drums.trigger(DrumVoiceId::OpenHat, 0.65, false, false, drums_p),
-                                15 => self.drums.trigger(DrumVoiceId::Clap, 0.76, true, false, drums_p),
-                                _ => {}
+                        FillKind::CrashImpact => {
+                            if rem == 8 {
+                                self.drums.trigger(DrumVoiceId::Cymbal, 0.90, true, false, drums_p);
                             }
                         }
-                        _ => {
-                            let voice = if phase >= 14 {
-                                DrumVoiceId::Snare
+                        FillKind::Auto => {
+                            let fill_phase = if matches!(phase, 12 | 13 | 14 | 15) {
+                                phase
                             } else {
-                                DrumVoiceId::Tom
+                                12 + (idx_in_fill / 2).min(3)
                             };
-                            let vel = 0.56 + (phase - 12) as f32 * 0.10;
-                            self.drums
-                                .trigger(voice, vel, phase == 15, false, drums_p);
+                            match song_vibe {
+                                Vibe::Trap808 | Vibe::AtlantaTrap | Vibe::FutureBass | Vibe::Dubstep => {
+                                    if fill_phase == 14 || fill_phase == 15 {
+                                        let n = if fill_phase == 14 { 3 } else { 2 };
+                                        let sub_len = base_step_samples / n as f32;
+                                        self.drums
+                                            .trigger(DrumVoiceId::ClosedHat, 0.78, false, false, drums_p);
+                                        for r in 1..n {
+                                            self.ratchets.push(RatchetEvent {
+                                                lane: DrumVoiceId::ClosedHat.index(),
+                                                samples_left: sub_len * r as f32,
+                                                vel: (0.76 - r as f32 * 0.10).max(0.42),
+                                                accent: false,
+                                                tune_offset: 0.0,
+                                            });
+                                        }
+                                    }
+                                    if fill_phase == 15 {
+                                        self.drums
+                                            .trigger(DrumVoiceId::Snare, 0.78, true, false, drums_p);
+                                    }
+                                }
+                                Vibe::BoomBap | Vibe::LofiChill | Vibe::NeoSoul | Vibe::LaWestCoast => {
+                                    match fill_phase {
+                                        13 => self.drums.trigger(DrumVoiceId::Snare, 0.46, false, false, drums_p),
+                                        14 => self.drums.trigger(DrumVoiceId::Kick, 0.68, false, false, drums_p),
+                                        15 => self.drums.trigger(DrumVoiceId::Snare, 0.72, false, false, drums_p),
+                                        _ => {}
+                                    }
+                                }
+                                Vibe::DeepHouse
+                                | Vibe::DetroitTechno
+                                | Vibe::AcidClub
+                                | Vibe::AmbientDub
+                                | Vibe::UkGarage => {
+                                    match fill_phase {
+                                        12 | 13 => self.drums.trigger(DrumVoiceId::CowbellRim, 0.55, false, false, drums_p),
+                                        14 => self.drums.trigger(DrumVoiceId::OpenHat, 0.65, false, false, drums_p),
+                                        15 => self.drums.trigger(DrumVoiceId::Clap, 0.76, true, false, drums_p),
+                                        _ => {}
+                                    }
+                                }
+                                _ => {
+                                    let voice = if fill_phase >= 14 {
+                                        DrumVoiceId::Snare
+                                    } else {
+                                        DrumVoiceId::Tom
+                                    };
+                                    let vel = 0.56 + (fill_phase - 12) as f32 * 0.10;
+                                    self.drums
+                                        .trigger(voice, vel, fill_phase == 15, false, drums_p);
+                                }
+                            }
                         }
                     }
                 }
+                if manual_fill && rem == 1 {
+                    self.pending_triggers.push((
+                        base_step_samples,
+                        PendingTrigger::Drum {
+                            lane: DrumVoiceId::Cymbal.index(),
+                            vel: 0.86,
+                            accent: true,
+                            flam: false,
+                            pitch_offset: 0,
+                            pan_lock: None,
+                        },
+                    ));
+                    self.active_fill_kind = FillKind::Auto;
+                }
             }
+            telemetry.active_fill_steps = self.force_fill_steps;
+        } else {
+            telemetry.active_fill_steps = 0;
         }
 
         // Helper: trigger a melodic step with proper gate/slide/motion
@@ -3488,7 +3772,11 @@ impl Runtime {
                 }
             }
             let moog_prob = p.party_mode || st.probability >= 0.999 || hash_f32(seed, global, 412) <= st.probability;
-            if st.active && moog_prob && !self.is_step_suppressed(Some(TrackId::Moog), None, None, global) {
+            if st.active
+                && moog_prob
+                && self.live_held_moog.is_empty()
+                && !self.is_step_suppressed(Some(TrackId::Moog), None, None, global)
+            {
                 let note = st.note;
                 if st.motion.any_locked() {
                     let mut m = st.motion;
@@ -3503,7 +3791,9 @@ impl Runtime {
                 }
                 if !st.slide {
                     if let Some(prev) = self.last_moog_note.take() {
-                        self.moog.note_off(prev);
+                        if !self.live_held_moog.contains(&prev) {
+                            self.moog.note_off(prev);
+                        }
                     }
                 }
                 let moog_p = if use_rig {
@@ -3613,7 +3903,11 @@ impl Runtime {
                 }
                 self.pending_triggers
                     .retain(|(_, ev)| !matches!(ev, PendingTrigger::PadNote { .. }));
-                self.pad_moog.all_notes_off();
+                for n in self.seq_pad_notes.drain(..) {
+                    if !self.live_held_pad.contains(&n) {
+                        self.pad_moog.note_off(n);
+                    }
+                }
                 let pad_p = if use_rig {
                     self.party_rig.as_ref().map(|r| &r.moog_pad).unwrap_or(&p.moog_pad)
                 } else {
@@ -3649,6 +3943,7 @@ impl Runtime {
                         } else {
                             (k as f32 * 3.2 * pocket_scale * 0.001 * self.sr).min(0.014 * self.sr)
                         };
+                        self.seq_pad_notes.push(n);
                         if strum_samples <= 1.0 {
                             self.pad_moog.note_on(n, vel, st.accent, false, pad_p);
                         } else {
@@ -3663,6 +3958,7 @@ impl Runtime {
                         }
                     }
                 } else {
+                    self.seq_pad_notes.push(st.note);
                     self.pad_moog
                         .note_on(st.note, st.velocity, st.accent, false, pad_p);
                 }
@@ -3714,15 +4010,24 @@ impl Runtime {
                     let e_prob = p.party_mode
                         || st.probability >= 0.999
                         || hash_f32(seed, global, 800 + ei as u32) <= st.probability;
-                    if st.active && e_prob && !self.is_step_suppressed(None, Some(ei), None, global) {
+                    let tr = &p.extra_tracks[ei];
+                    let mono_live_held = !tr.synth.poly_mode && !self.live_held_extra[ei].is_empty();
+                    if st.active
+                        && e_prob
+                        && !mono_live_held
+                        && !self.is_step_suppressed(None, Some(ei), None, global)
+                    {
                         let synth = &mut self.extra_synths[ei];
-                        let tr = &p.extra_tracks[ei];
                         if st.motion.any_locked() {
                             synth.set_motion_locks(st.motion);
                         } else {
                             synth.clear_motion_locks();
                         }
-                        synth.all_notes_off();
+                        for n in self.seq_extra_notes[ei].drain(..) {
+                            if !self.live_held_extra[ei].contains(&n) {
+                                synth.note_off(n);
+                            }
+                        }
                         if st.chord != crate::model::ChordType::Single {
                             let notes_to_play = if party_evolve_active || p.party_mode {
                                 pad_notes.clone()
@@ -3734,9 +4039,11 @@ impl Runtime {
                                 voice_led_chord(dj_root, slot, 60)
                             };
                             for n in notes_to_play {
+                                self.seq_extra_notes[ei].push(n);
                                 synth.note_on(n, st.velocity, st.accent, false, &tr.synth);
                             }
                         } else {
+                            self.seq_extra_notes[ei].push(st.note);
                             synth.note_on(st.note, st.velocity, st.accent, false, &tr.synth);
                         }
                         self.extra_gates[ei] = base_step_samples * e_gscale * st.gate.clamp(0.25, 16.0);
@@ -3797,7 +4104,11 @@ impl Runtime {
                 n
             };
             let mono_prob = p.party_mode || st.probability >= 0.999 || hash_f32(seed, global, 512) <= st.probability;
-            if st.active && mono_prob && !self.is_step_suppressed(Some(TrackId::Monologue), None, None, global) {
+            if st.active
+                && mono_prob
+                && self.live_held_mono.is_empty()
+                && !self.is_step_suppressed(Some(TrackId::Monologue), None, None, global)
+            {
                 let note = if follow_override {
                     pick_arp_note(global)
                 } else {
@@ -3857,7 +4168,11 @@ impl Runtime {
             if let Some(a_idx) = a_prim {
                 let st = seq.steps[a_idx];
                 let a_prob = p.party_mode || st.probability >= 0.999 || hash_f32(seed, global, 612) <= st.probability;
-                if st.active && a_prob && !self.is_step_suppressed(Some(TrackId::Tb303), None, None, global) {
+                if st.active
+                    && a_prob
+                    && self.live_held_acid.is_empty()
+                    && !self.is_step_suppressed(Some(TrackId::Tb303), None, None, global)
+                {
                     let note = if follow_override {
                         let tone = arp_tones[global % arp_tones.len().max(1)];
                         (bass_root + 12 + (tone % 12)).clamp(36, 76)
@@ -4239,26 +4554,34 @@ impl Runtime {
         // Advance Vintage Hardware Arpeggiator (runs live whether playing or stopped!)
         self.process_live_arp(p);
 
-        // Advance per-voice gate timers (proper sustain & release!)
+        // Advance per-voice gate timers (proper sustain & release without killing live held notes!)
         if self.gate_moog > 0.0 {
             self.gate_moog -= 1.0;
             if self.gate_moog <= 0.0 && !self.live_chord_held {
                 if let Some(n) = self.last_moog_note.take() {
-                    self.moog.note_off(n);
+                    if !self.live_held_moog.contains(&n) {
+                        self.moog.note_off(n);
+                    }
                 }
             }
         }
         if self.gate_pad > 0.0 {
             self.gate_pad -= 1.0;
             if self.gate_pad <= 0.0 && !self.live_chord_held {
-                self.pad_moog.all_notes_off();
+                for n in self.seq_pad_notes.drain(..) {
+                    if !self.live_held_pad.contains(&n) {
+                        self.pad_moog.note_off(n);
+                    }
+                }
             }
         }
         if self.gate_mono > 0.0 {
             self.gate_mono -= 1.0;
             if self.gate_mono <= 0.0 {
                 if let Some(n) = self.last_mono_note.take() {
-                    self.mono.note_off(n);
+                    if !self.live_held_mono.contains(&n) {
+                        self.mono.note_off(n);
+                    }
                 }
             }
         }
@@ -4266,13 +4589,15 @@ impl Runtime {
             self.gate_acid -= 1.0;
             if self.gate_acid <= 0.0 {
                 if let Some(n) = self.last_acid_note.take() {
-                    self.acid.note_off(n);
+                    if !self.live_held_acid.contains(&n) {
+                        self.acid.note_off(n);
+                    }
                 }
             }
         }
         if self.gate_sampler > 0.0 {
             self.gate_sampler -= 1.0;
-            if self.gate_sampler <= 0.0 {
+            if self.gate_sampler <= 0.0 && self.live_held_sampler.is_empty() {
                 self.sampler.all_notes_off();
             }
         }
@@ -4280,7 +4605,11 @@ impl Runtime {
             if self.extra_gates[ei] > 0.0 {
                 self.extra_gates[ei] -= 1.0;
                 if self.extra_gates[ei] <= 0.0 {
-                    self.extra_synths[ei].all_notes_off();
+                    for n in self.seq_extra_notes[ei].drain(..) {
+                        if !self.live_held_extra[ei].contains(&n) {
+                            self.extra_synths[ei].note_off(n);
+                        }
+                    }
                 }
             }
         }
@@ -4358,6 +4687,12 @@ impl Runtime {
             samp_p = p.sampler.clone();
         }
         if self.midi_bend_semi.abs() > 0.005 {
+            moog_p.pitch_bend = (moog_p.pitch_bend + self.midi_bend_semi).clamp(-12.0, 12.0);
+            moog_p.arp2600.pitch_bend =
+                (moog_p.arp2600.pitch_bend + self.midi_bend_semi).clamp(-12.0, 12.0);
+            pad_p.pitch_bend = (pad_p.pitch_bend + self.midi_bend_semi).clamp(-12.0, 12.0);
+            pad_p.arp2600.pitch_bend =
+                (pad_p.arp2600.pitch_bend + self.midi_bend_semi).clamp(-12.0, 12.0);
             acid_p.tuning = (acid_p.tuning + self.midi_bend_semi).clamp(-12.0, 12.0);
             mono_p.vco2_pitch = (mono_p.vco2_pitch + self.midi_bend_semi).clamp(-12.0, 12.0);
             samp_p.tune_cents = (samp_p.tune_cents + self.midi_bend_semi * 100.0).clamp(-1200.0, 1200.0);
@@ -4495,6 +4830,8 @@ impl Runtime {
         let mut rev_r = riser_sig * 0.45 + whoosh_sig * 0.35;
 
         // 0: Bass (Moog) — center sub punch + true stereo upper harmonics + console strip EQ + deep sidechain pocket
+        self.moog.set_bpm(p.bpm);
+        self.moog.set_transport_playing(playing);
         let (moog_l, moog_r) = self.moog.process_stereo(&moog_p);
         let moog_l = moog_l * duck_bass;
         let moog_r = moog_r * duck_bass;
@@ -4683,16 +5020,25 @@ impl Runtime {
         }
 
         // 5: Chords / MoogPad — true stereo unison + lush Juno BBD chorus + 120Hz HPF & 1.8kHz pocket console strip
+        self.pad_moog.set_bpm(p.bpm);
+        self.pad_moog.set_transport_playing(playing);
         let (pad_l, pad_r) = self.pad_moog.process_stereo(&pad_p);
         let pad_duck = 0.48 + 0.52 * duck;
-        let (pwl, pwr) = self
-            .pad_chorus
-            .process_stereo(pad_l * pad_duck, pad_r * pad_duck, chorus_amt.max(0.32));
+        let (pwl, pwr) = if pad_p.engine == crate::model::SynthEngine::ElectricGuitar {
+            (pad_l * pad_duck, pad_r * pad_duck)
+        } else {
+            self.pad_chorus
+                .process_stereo(pad_l * pad_duck, pad_r * pad_duck, chorus_amt.max(0.32))
+        };
         self.track_peaks[5] *= 0.9990;
         if audible(p.mixer.moog_pad_mute, p.mixer.moog_pad_solo) {
             let sl_raw = pwl * vol_pad * 0.82;
             let sr_raw = pwr * vol_pad * 0.82;
-            let (eq_l, eq_r) = self.channel_eq.process_pad((sl_raw, sr_raw));
+            let (eq_l, eq_r) = if pad_p.engine == crate::model::SynthEngine::ElectricGuitar {
+                (sl_raw, sr_raw)
+            } else {
+                self.channel_eq.process_pad((sl_raw, sr_raw))
+            };
             let (sl, sr_v) = apply_track_filter(
                 &mut self.pad_filter.0,
                 &mut self.pad_filter.1,
@@ -4720,7 +5066,23 @@ impl Runtime {
         // 6+: Extra Dynamic Synth Tracks (tracks 7..=16) + true stereo + per-instrument filter + width
         let extra_duck = 0.52 + 0.48 * duck;
         for (ei, tr) in p.extra_tracks.iter().take(MAX_EXTRA_TRACKS).enumerate() {
-            let (esl, esr) = self.extra_synths[ei].process_stereo(&tr.synth);
+            self.extra_synths[ei].set_bpm(p.bpm);
+            self.extra_synths[ei].set_transport_playing(playing);
+            let (esl, esr) = if self.midi_bend_semi.abs() > 0.005 || self.midi_aftertouch > 0.005 {
+                let mut ex_p = tr.synth.clone();
+                if self.midi_bend_semi.abs() > 0.005 {
+                    ex_p.pitch_bend = (ex_p.pitch_bend + self.midi_bend_semi).clamp(-12.0, 12.0);
+                    ex_p.arp2600.pitch_bend =
+                        (ex_p.arp2600.pitch_bend + self.midi_bend_semi).clamp(-12.0, 12.0);
+                }
+                if self.midi_aftertouch > 0.005 {
+                    let cut_mul = 1.0 + self.midi_aftertouch * 1.45;
+                    ex_p.cutoff = (ex_p.cutoff * cut_mul).clamp(60.0, 16_500.0);
+                }
+                self.extra_synths[ei].process_stereo(&ex_p)
+            } else {
+                self.extra_synths[ei].process_stereo(&tr.synth)
+            };
             let s_l = esl * extra_duck;
             let s_r = esr * extra_duck;
             if audible(tr.mute, tr.solo) {
@@ -4864,6 +5226,25 @@ impl Runtime {
             fx_params.repeat = fx_params.repeat.max(self.party_repeat_fx).clamp(0.0, 0.9);
         }
 
+        // HOLD WASH: sweeping HPF + lush reverb/delay build for DJ transitions
+        let wash_target = if self.live_wash { 1.0 } else { 0.0 };
+        let wash_coeff = if self.live_wash {
+            one_pole_coeff(2.2, self.sr)
+        } else {
+            one_pole_coeff(14.0, self.sr)
+        };
+        self.wash_env += (wash_target - self.wash_env) * wash_coeff;
+        if self.wash_env > 0.01 {
+            fx_params.global_filter_enabled = true;
+            fx_params.global_filter_mode = GlobalFilterMode::HighPass;
+            let wash_cut = 48.0 * (2_200.0_f32 / 48.0).powf(self.wash_env.clamp(0.0, 1.0));
+            fx_params.global_filter_cutoff = wash_cut.clamp(40.0, 2_400.0);
+            fx_params.global_filter_resonance =
+                (fx_params.global_filter_resonance + 0.24 * self.wash_env).min(0.76);
+            fx_params.reverb_mix = (fx_params.reverb_mix + 0.42 * self.wash_env).min(0.88);
+            fx_params.delay_mix = (fx_params.delay_mix + 0.28 * self.wash_env).min(0.82);
+        }
+
         let active_bpm = if p.party_mode && self.party_live_bpm >= 40.0 {
             self.party_live_bpm
         } else {
@@ -4883,8 +5264,155 @@ impl Runtime {
         );
 
         let master = p.mixer.master_volume.clamp(0.0, 1.3);
-        let out_l = (fx_l * master).clamp(-0.98, 0.98);
-        let out_r = (fx_r * master).clamp(-0.98, 0.98);
+        let dry_l = (fx_l * master).clamp(-0.98, 0.98);
+        let dry_r = (fx_r * master).clamp(-0.98, 0.98);
+
+        // MASTER TURNTABLE PLATTER: Tape Stop, Tape Start, Scratch & Live Reverse (Hermite ring buffer)
+        let n_tape = self.tape_buf_l.len().max(1);
+        let max_del = n_tape.saturating_sub(6).max(4) as f32;
+        let w = self.tape_write_pos % n_tape;
+        self.tape_buf_l[w] = dry_l;
+        self.tape_buf_r[w] = dry_r;
+        self.tape_write_pos = (w + 1) % n_tape;
+
+        // 1) Tape Stop / Tape Start motor stage
+        let (mut out_l, mut out_r) = if self.tape_stop {
+            self.tape_start_phase = 0.0;
+            self.tape_start_catchup = 0.0;
+            if self.tape_speed >= 0.999 {
+                self.tape_read_pos = 2.0;
+            }
+            self.tape_speed = (self.tape_speed - 1.0 / (0.48 * self.sr).max(1.0)).max(0.0);
+            self.tape_read_pos = (self.tape_read_pos + (1.0 - self.tape_speed)).min(max_del);
+            let gain = (self.tape_speed / 0.14).clamp(0.0, 1.0);
+            let tl = read_ring_hermite(&self.tape_buf_l, self.tape_write_pos, self.tape_read_pos) * gain;
+            let tr_s = read_ring_hermite(&self.tape_buf_r, self.tape_write_pos, self.tape_read_pos) * gain;
+            (tl.clamp(-0.98, 0.98), tr_s.clamp(-0.98, 0.98))
+        } else if self.tape_start_phase > 0.0 {
+            if self.tape_start_phase < 1.0 {
+                self.tape_start_phase =
+                    (self.tape_start_phase + 1.0 / (0.52 * self.sr).max(1.0)).min(1.0);
+                let rem = 1.0 - self.tape_start_phase;
+                let spd = 0.04 + 0.96 * (1.0 - rem * rem);
+                self.tape_speed = spd;
+                self.tape_read_pos = (self.tape_read_pos + (1.0 - spd)).clamp(2.0, max_del);
+                let gain = (spd / 0.12).clamp(0.0, 1.0);
+                let tl = read_ring_hermite(&self.tape_buf_l, self.tape_write_pos, self.tape_read_pos) * gain;
+                let tr_s = read_ring_hermite(&self.tape_buf_r, self.tape_write_pos, self.tape_read_pos) * gain;
+                (tl.clamp(-0.98, 0.98), tr_s.clamp(-0.98, 0.98))
+            } else {
+                self.tape_start_catchup =
+                    (self.tape_start_catchup + 1.0 / (0.040 * self.sr).max(1.0)).min(1.0);
+                let tl = read_ring_hermite(&self.tape_buf_l, self.tape_write_pos, self.tape_read_pos);
+                let tr_s = read_ring_hermite(&self.tape_buf_r, self.tape_write_pos, self.tape_read_pos);
+                let xf = self.tape_start_catchup;
+                if xf >= 0.999 {
+                    self.tape_start_phase = 0.0;
+                    self.tape_start_catchup = 0.0;
+                    self.tape_speed = 1.0;
+                }
+                (
+                    (tl * (1.0 - xf) + dry_l * xf).clamp(-0.98, 0.98),
+                    (tr_s * (1.0 - xf) + dry_r * xf).clamp(-0.98, 0.98),
+                )
+            }
+        } else if self.tape_speed < 0.999 {
+            self.tape_speed = (self.tape_speed + 1.0 / (0.12 * self.sr).max(1.0)).min(1.0);
+            self.tape_read_pos = (self.tape_read_pos + (1.0 - self.tape_speed)).min(max_del);
+            let tl = read_ring_hermite(&self.tape_buf_l, self.tape_write_pos, self.tape_read_pos);
+            let tr_s = read_ring_hermite(&self.tape_buf_r, self.tape_write_pos, self.tape_read_pos);
+            let xf = self.tape_speed;
+            (
+                (tl * (1.0 - xf) + dry_l * xf).clamp(-0.98, 0.98),
+                (tr_s * (1.0 - xf) + dry_r * xf).clamp(-0.98, 0.98),
+            )
+        } else {
+            (dry_l, dry_r)
+        };
+        telemetry.tape_spinning_up = self.tape_start_phase > 0.0 && self.tape_start_phase < 1.0;
+
+        // 2) Momentary Live Reverse (-1.0x backward platter playback)
+        let rev_slew = (1.0 / (0.006 * self.sr)).clamp(0.0004, 0.2);
+        let rev_target = if self.reverse_live { 1.0 } else { 0.0 };
+        if self.reverse_live && !self.reverse_was_active {
+            self.reverse_del = 6.0;
+        }
+        self.reverse_was_active = self.reverse_live;
+        self.reverse_mix += rev_slew * (rev_target - self.reverse_mix);
+        if self.reverse_mix > 0.0005 {
+            self.reverse_del += 2.0;
+            let wrap_zone = 512.0_f32.min(max_del * 0.15);
+            let wrap_gain = if self.reverse_del >= max_del - 8.0 {
+                self.reverse_del = 6.0;
+                0.0
+            } else if self.reverse_del > max_del - wrap_zone {
+                ((max_del - 8.0 - self.reverse_del) / wrap_zone).clamp(0.0, 1.0)
+            } else if self.reverse_del < 6.0 + 128.0 {
+                ((self.reverse_del - 6.0) / 128.0).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let rl = read_ring_hermite(&self.tape_buf_l, self.tape_write_pos, self.reverse_del) * wrap_gain;
+            let rr = read_ring_hermite(&self.tape_buf_r, self.tape_write_pos, self.reverse_del) * wrap_gain;
+            let m = self.reverse_mix;
+            out_l = (out_l * (1.0 - m) + rl * m).clamp(-0.98, 0.98);
+            out_r = (out_r * (1.0 - m) + rr * m).clamp(-0.98, 0.98);
+        }
+
+        // 3) Momentary DJ Turntable Scratch (BPM-locked chirp/baby scrub + transformer cut)
+        let scr_slew = (1.0 / (0.004 * self.sr)).clamp(0.0005, 0.25);
+        let scr_target = if self.scratch_live { 1.0 } else { 0.0 };
+        let base_anchor = (0.16 * self.sr).min(max_del * 0.30).max(32.0);
+        if self.scratch_live && !self.scratch_was_active {
+            self.scratch_anchor_del = base_anchor;
+            self.scratch_phase = 0.0;
+            self.scratch_stroke = 0;
+            self.scratch_fader = 1.0;
+        }
+        self.scratch_was_active = self.scratch_live;
+        self.scratch_mix += scr_slew * (scr_target - self.scratch_mix);
+        if self.scratch_mix > 0.0005 {
+            let strokes_per_beat = if (self.scratch_stroke % 4) >= 2 { 3.0 } else { 2.0 };
+            let cyc_hz = (active_bpm.clamp(60.0, 200.0) / 60.0) * strokes_per_beat;
+            let next_ph = self.scratch_phase + cyc_hz / self.sr.max(8000.0);
+            if next_ph >= 1.0 {
+                self.scratch_phase = next_ph.fract();
+                self.scratch_stroke = self.scratch_stroke.wrapping_add(1);
+                if self.scratch_anchor_del > max_del * 0.65 {
+                    self.scratch_anchor_del = base_anchor;
+                }
+            } else {
+                self.scratch_phase = next_ph;
+            }
+            let ph = self.scratch_phase;
+            let s_pos = if ph < 0.58 {
+                let u = ph / 0.58;
+                u + 0.14 * (std::f32::consts::PI * u).sin()
+            } else {
+                let u = (ph - 0.58) / 0.42;
+                (1.0 - u) - 0.12 * (std::f32::consts::PI * u).sin()
+            };
+            let amp = (0.072 * self.sr)
+                .min(self.scratch_anchor_del - 8.0)
+                .max(12.0);
+            let scr_del = (self.scratch_anchor_del - s_pos * amp).clamp(4.0, max_del);
+            self.scratch_anchor_del = (self.scratch_anchor_del + 1.0).min(max_del - 8.0);
+
+            let cut_closed = ph < 0.055 || ph > 0.955 || (ph - 0.58).abs() < 0.048;
+            let fader_tgt = if cut_closed { 0.06 } else { 1.0 };
+            let fader_slew = (1.0 / (0.0022 * self.sr)).clamp(0.001, 0.35);
+            self.scratch_fader += fader_slew * (fader_tgt - self.scratch_fader);
+
+            let sl = read_ring_hermite(&self.tape_buf_l, self.tape_write_pos, scr_del)
+                * self.scratch_fader
+                * 1.08;
+            let sr_v = read_ring_hermite(&self.tape_buf_r, self.tape_write_pos, scr_del)
+                * self.scratch_fader
+                * 1.08;
+            let m = self.scratch_mix;
+            out_l = (out_l * (1.0 - m) + sl.clamp(-0.98, 0.98) * m).clamp(-0.98, 0.98);
+            out_r = (out_r * (1.0 - m) + sr_v.clamp(-0.98, 0.98) * m).clamp(-0.98, 0.98);
+        }
         self.peak_l = (self.peak_l * 0.9992).max(out_l.abs());
         self.peak_r = (self.peak_r * 0.9992).max(out_r.abs());
         telemetry.peak_l = self.peak_l;
@@ -4919,6 +5447,12 @@ pub struct AudioEngine {
     pub status: String,
     pub drum_cut: Arc<AtomicBool>,
     pub snare_build: Arc<AtomicBool>,
+    pub bass_cut: Arc<AtomicBool>,
+    pub live_wash: Arc<AtomicBool>,
+    pub tape_stop: Arc<AtomicBool>,
+    pub scratch_live: Arc<AtomicBool>,
+    pub reverse_live: Arc<AtomicBool>,
+    swapped_pattern_to: Arc<AtomicUsize>,
     pub selected_sample_part: Arc<AtomicUsize>,
     live_queue: Arc<Mutex<VecDeque<LiveEvent>>>,
     telemetry: Arc<Mutex<EngineTelemetry>>,
@@ -4926,6 +5460,15 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
+    pub fn take_swapped_pattern(&self) -> Option<usize> {
+        let v = self.swapped_pattern_to.swap(usize::MAX, Ordering::AcqRel);
+        if v == usize::MAX {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
     #[cfg(test)]
     pub fn start_silent(project: Project) -> Self {
         Self {
@@ -4938,6 +5481,12 @@ impl AudioEngine {
             status: "Stereo Audio Live @ 44100 Hz".into(),
             drum_cut: Arc::new(AtomicBool::new(false)),
             snare_build: Arc::new(AtomicBool::new(false)),
+            bass_cut: Arc::new(AtomicBool::new(false)),
+            live_wash: Arc::new(AtomicBool::new(false)),
+            tape_stop: Arc::new(AtomicBool::new(false)),
+            scratch_live: Arc::new(AtomicBool::new(false)),
+            reverse_live: Arc::new(AtomicBool::new(false)),
+            swapped_pattern_to: Arc::new(AtomicUsize::new(usize::MAX)),
             selected_sample_part: Arc::new(AtomicUsize::new(0)),
             live_queue: Arc::new(Mutex::new(VecDeque::new())),
             telemetry: Arc::new(Mutex::new(EngineTelemetry::default())),
@@ -4976,6 +5525,12 @@ impl AudioEngine {
         let scope = Arc::new(OutputScope::new(256));
         let drum_cut = Arc::new(AtomicBool::new(false));
         let snare_build = Arc::new(AtomicBool::new(false));
+        let bass_cut = Arc::new(AtomicBool::new(false));
+        let live_wash = Arc::new(AtomicBool::new(false));
+        let tape_stop = Arc::new(AtomicBool::new(false));
+        let scratch_live = Arc::new(AtomicBool::new(false));
+        let reverse_live = Arc::new(AtomicBool::new(false));
+        let swapped_pattern_to = Arc::new(AtomicUsize::new(usize::MAX));
         let selected_sample_part = Arc::new(AtomicUsize::new(0));
         let live_queue = Arc::new(Mutex::new(VecDeque::new()));
         let telemetry = Arc::new(Mutex::new(EngineTelemetry::default()));
@@ -4992,6 +5547,12 @@ impl AudioEngine {
                 status: "No audio output device".into(),
                 drum_cut,
                 snare_build,
+                bass_cut,
+                live_wash,
+                tape_stop,
+                scratch_live,
+                reverse_live,
+                swapped_pattern_to,
                 selected_sample_part,
                 live_queue,
                 telemetry,
@@ -5009,6 +5570,12 @@ impl AudioEngine {
                 status: "No default output config".into(),
                 drum_cut,
                 snare_build,
+                bass_cut,
+                live_wash,
+                tape_stop,
+                scratch_live,
+                reverse_live,
+                swapped_pattern_to,
                 selected_sample_part,
                 live_queue,
                 telemetry,
@@ -5025,6 +5592,12 @@ impl AudioEngine {
         let scope_ref = scope.clone();
         let cut_ref = drum_cut.clone();
         let build_ref = snare_build.clone();
+        let bass_cut_ref = bass_cut.clone();
+        let wash_ref = live_wash.clone();
+        let tape_ref = tape_stop.clone();
+        let scratch_ref = scratch_live.clone();
+        let reverse_ref = reverse_live.clone();
+        let swap_pat_ref = swapped_pattern_to.clone();
         let part_ref = selected_sample_part.clone();
         let q_ref = live_queue.clone();
         let tel_ref = telemetry.clone();
@@ -5059,6 +5632,11 @@ impl AudioEngine {
                 let is_playing = play_ref.load(Ordering::Relaxed);
                 let is_cut = cut_ref.load(Ordering::Relaxed);
                 let is_build = build_ref.load(Ordering::Relaxed);
+                rt.bass_cut = bass_cut_ref.load(Ordering::Relaxed);
+                rt.live_wash = wash_ref.load(Ordering::Relaxed);
+                rt.tape_stop = tape_ref.load(Ordering::Relaxed);
+                rt.scratch_live = scratch_ref.load(Ordering::Relaxed);
+                rt.reverse_live = reverse_ref.load(Ordering::Relaxed);
                 let sel_part = part_ref.load(Ordering::Relaxed);
 
                 for frame in data.chunks_mut(channels.max(1)) {
@@ -5081,6 +5659,9 @@ impl AudioEngine {
                 step_ref.store(rt.step.saturating_sub(1), Ordering::Relaxed);
                 let prog = (1.0 - rt.tick_left / rt.last_step_dur.max(1.0)).clamp(0.0, 1.0);
                 prog_ref.store(prog.to_bits(), Ordering::Relaxed);
+                if let Some(sp) = rt.swapped_pattern_to.take() {
+                    swap_pat_ref.store(sp, Ordering::Release);
+                }
                 if let Ok(mut t) = tel_ref.try_lock() {
                     *t = local_tel.clone();
                 }
@@ -5101,6 +5682,12 @@ impl AudioEngine {
                     status: format!("Stereo Audio Live @ {} Hz", sr as u32),
                     drum_cut,
                     snare_build,
+                    bass_cut,
+                    live_wash,
+                    tape_stop,
+                    scratch_live,
+                    reverse_live,
+                    swapped_pattern_to,
                     selected_sample_part,
                     live_queue,
                     telemetry,
@@ -5116,6 +5703,12 @@ impl AudioEngine {
                     status: format!("Audio play error: {e}"),
                     drum_cut,
                     snare_build,
+                    bass_cut,
+                    live_wash,
+                    tape_stop,
+                    scratch_live,
+                    reverse_live,
+                    swapped_pattern_to,
                     selected_sample_part,
                     live_queue,
                     telemetry,
@@ -5132,6 +5725,12 @@ impl AudioEngine {
                 status: format!("Audio stream error: {e}"),
                 drum_cut,
                 snare_build,
+                bass_cut,
+                live_wash,
+                tape_stop,
+                scratch_live,
+                reverse_live,
+                swapped_pattern_to,
                 selected_sample_part,
                 live_queue,
                 telemetry,
@@ -7591,7 +8190,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(total, 156, "Expected 156 Studio presets across 6 tracks");
+        assert_eq!(total, 172, "Expected 172 Studio presets across 6 tracks");
 
         let p = Project::default();
         let patch = UserPatch {
@@ -8115,5 +8714,782 @@ mod tests {
         assert!(!imp_rig.enable_303 && imp_rig.enable_sampler);
         let acid_rig = build_party_song_rig_with_reroll(&p, Vibe::AcidClub, 1, 0x9999, true, 0);
         assert!(acid_rig.enable_303 && !acid_rig.enable_sampler);
+    }
+
+    #[test]
+    fn hammond_organ_and_leslie_rotary_render_cleanly() {
+        use crate::dsp::{HammondOrganSynth, LeslieRotary};
+        use crate::model::{LeslieSpeed, OrganParams};
+
+        let sr = 44_100.0_f32;
+        let mut org = HammondOrganSynth::new(sr);
+        let mut leslie = LeslieRotary::new(sr);
+
+        for bank in 0..8u8 {
+            org.all_notes_off();
+            for &n in &[48u8, 60, 64, 67, 96] {
+                org.note_on(n, 0.88, n == 60, true);
+            }
+            let organ_p = OrganParams::from_bank(bank);
+            let mut energy = 0.0_f32;
+            let mut stereo_diff = 0.0_f32;
+            let speed = match bank % 3 {
+                0 => LeslieSpeed::Slow,
+                1 => LeslieSpeed::Fast,
+                _ => LeslieSpeed::Brake,
+            };
+            for _ in 0..2048 {
+                let (ol, or) = org.process_stereo(&organ_p, 4800.0, 0.35, 0.003, 0.14, 0.0, 0.18);
+                let (ll, lr) = leslie.process_stereo(ol, or, 0.85, speed);
+                assert!(ll.is_finite() && lr.is_finite() && ll.abs() <= 1.5 && lr.abs() <= 1.5);
+                energy += ll * ll + lr * lr;
+                stereo_diff += (ll - lr).abs();
+            }
+            assert!(energy > 0.05, "Hammond bank {bank} produced near-zero energy");
+            assert!(stereo_diff > 0.01, "Leslie speed {speed:?} produced mono output");
+        }
+
+        // Verify individual 9-drawbar edits measurably shape the organ output
+        let mut org_a = HammondOrganSynth::new(sr);
+        let mut org_b = HammondOrganSynth::new(sr);
+        org_a.note_on(60, 0.9, false, true);
+        org_b.note_on(60, 0.9, false, true);
+        let p_low = OrganParams {
+            drawbars: [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            perc_level: 0.0,
+            key_click: 0.0,
+            ..OrganParams::from_bank(0)
+        };
+        let p_high = OrganParams {
+            drawbars: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            perc_level: 0.0,
+            key_click: 0.0,
+            ..OrganParams::from_bank(0)
+        };
+        let mut diff = 0.0_f32;
+        for _ in 0..1024 {
+            let (al, _) = org_a.process_stereo(&p_low, 8000.0, 0.1, 0.002, 0.1, 0.0, 0.0);
+            let (bl, _) = org_b.process_stereo(&p_high, 8000.0, 0.1, 0.002, 0.1, 0.0, 0.0);
+            diff += (al - bl).abs();
+        }
+        assert!(diff > 5.0, "Changing drawbars did not change audio output: diff={diff}");
+    }
+
+    #[test]
+    fn cr78_hammond_drums_and_compurhythm_synth_render_cleanly() {
+        use crate::dsp::{CompuRhythmSynth, DrumMachine};
+        use crate::model::{
+            generate_classic_drum_pattern, ClassicDrumPattern, DrumKitParams, DrumModel,
+            DrumVoiceId,
+        };
+
+        let sr = 44_100.0_f32;
+        for model in [DrumModel::Cr78, DrumModel::HammondDrums] {
+            let mut dm = DrumMachine::new(sr);
+            let mut kit = DrumKitParams::default();
+            kit.set_all_model(model);
+            for &voice in &DrumVoiceId::ALL {
+                dm.trigger(voice, 0.92, true, false, &kit);
+                let mut e = 0.0_f32;
+                for _ in 0..1024 {
+                    let (l, r) = dm.process_sample(&kit);
+                    assert!(l.is_finite() && r.is_finite() && l.abs() <= 1.5 && r.abs() <= 1.5);
+                    e += l * l + r * r;
+                }
+                assert!(e > 0.005, "DrumModel {model:?} voice {voice:?} silent");
+            }
+        }
+
+        for &pat in &ClassicDrumPattern::ALL {
+            let seq = generate_classic_drum_pattern(pat, 0x7878);
+            let active_hits: usize = seq
+                .lanes
+                .iter()
+                .map(|l| l.steps.iter().filter(|s| s.active).count())
+                .sum();
+            assert!(active_hits >= 12, "Classic pattern {pat:?} had too few hits ({active_hits})");
+        }
+
+        let mut compu = CompuRhythmSynth::new(sr);
+        for bank in 0..6u8 {
+            compu.all_notes_off();
+            compu.note_on(60, 0.90, true, bank);
+            compu.note_on(64, 0.82, false, bank);
+            let mut energy = 0.0_f32;
+            for _ in 0..4096 {
+                let (l, r) = compu.process_stereo(bank, 0.50, 5200.0, 0.25, 0.22, 0.0, 0.0);
+                assert!(l.is_finite() && r.is_finite() && l.abs() <= 1.5 && r.abs() <= 1.5);
+                energy += l * l + r * r;
+            }
+            assert!(energy > 0.01, "CompuRhythm bank {bank} produced silent output");
+        }
+    }
+
+    #[test]
+    fn procedural_play_mutates_tracks_respects_locks_and_renders_cleanly() {
+        use crate::model::{
+            procedural_compose_fresh, procedural_reroll_band, procedural_start,
+            procedural_tick_bar, ProceduralState, ProceduralStyle,
+        };
+
+        let mut p = Project::default();
+        p.procedural_mode = true;
+        p.procedural.chaos = 0.72;
+        p.procedural.auto_pick_instruments = true;
+        p.procedural.swap_every_bars = 2;
+        p.procedural.track_locks[1] = true; // Lock Moog Bass!
+        let locked_bass_preset = p.voice_presets[1];
+        let locked_bass_seq = p.current_pattern().moog.clone();
+
+        let mut state = ProceduralState::default();
+        procedural_start(&mut p, &mut state);
+        for &style in &ProceduralStyle::ALL {
+            p.procedural.style = style;
+            let _ = procedural_compose_fresh(&mut p, &mut state);
+            let _ = procedural_reroll_band(&mut p, &mut state);
+            for bar in 0..8 {
+                let _ = procedural_tick_bar(&mut p, &mut state, bar);
+            }
+        }
+        assert_eq!(p.voice_presets[1], locked_bass_preset, "Locked bass preset changed");
+        assert_eq!(p.current_pattern().moog, locked_bass_seq, "Locked bass pattern changed");
+        assert!(!state.action_log.is_empty());
+
+        let mut rt = Runtime::new(44_100.0);
+        let mut tel = EngineTelemetry::default();
+        let mut energy = 0.0_f32;
+        for _ in 0..8192 {
+            let (l, r) = rt.process_sample(&p, true, false, false, 0, &mut tel);
+            assert!(l.is_finite() && r.is_finite() && l.abs() <= 1.0 && r.abs() <= 1.0);
+            energy += l * l + r * r;
+        }
+        assert!(energy > 0.01, "Procedural Play rendered silent output");
+    }
+
+    #[test]
+    fn engine_switch_declick_crossfade_prevents_harsh_discontinuity() {
+        use crate::dsp::MoogSynth;
+        use crate::model::{LeslieSpeed, MoogParams, SynthEngine};
+
+        let sr = 44_100.0;
+        let mut synth = MoogSynth::new(sr);
+        let mut params = MoogParams::default();
+        params.engine = SynthEngine::HammondOrgan;
+        params.leslie_mix = 0.85;
+        params.leslie_speed = LeslieSpeed::Fast;
+
+        synth.note_on(60, 0.95, true, false, &params);
+        synth.note_on(64, 0.90, false, false, &params);
+        let mut prev_l = 0.0_f32;
+        for _ in 0..2048 {
+            let (l, r) = synth.process_stereo(&params);
+            assert!(l.is_finite() && r.is_finite());
+            prev_l = l;
+        }
+
+        // Switch abruptly mid-chord from Hammond Organ (+ Leslie) to CompuRhythm!
+        params.engine = SynthEngine::CompuRhythm;
+        params.leslie_mix = 0.0;
+        let mut max_step_jump = 0.0_f32;
+        for i in 0..2048 {
+            if i == 10 {
+                synth.note_on(60, 0.92, true, false, &params);
+            }
+            let (l, r) = synth.process_stereo(&params);
+            assert!(l.is_finite() && r.is_finite());
+            if i < 60 {
+                max_step_jump = max_step_jump.max((l - prev_l).abs());
+            }
+            prev_l = l;
+        }
+        assert!(
+            max_step_jump < 0.12,
+            "Engine switch discontinuity was too large ({max_step_jump}), expected de-clicked crossfade"
+        );
+    }
+
+    #[test]
+    fn cr78_multi_rhythm_latch_combines_disco_and_waltz_and_balance_tilts_mix() {
+        use crate::dsp::DrumMachine;
+        use crate::model::{
+            generate_classic_drum_pattern, generate_combined_classic_drum_pattern,
+            ClassicDrumPattern, Cr78PanelState, DrumKitParams, DrumModel, DrumVoiceId,
+        };
+
+        let mut cr78 = Cr78PanelState::default();
+        // Latch DISCO (bit 1) + WALTZ (bit 4) simultaneously!
+        cr78.latched_mask = (1 << 1) | (1 << 4);
+        let disco_only = generate_classic_drum_pattern(ClassicDrumPattern::Cr78Disco, 123);
+        let waltz_only = generate_classic_drum_pattern(ClassicDrumPattern::Cr78Waltz, 123);
+        let combined = generate_combined_classic_drum_pattern(&cr78, 123);
+
+        let disco_hits: usize = disco_only.lanes.iter().map(|l| l.steps.iter().filter(|s| s.active).count()).sum();
+        let waltz_hits: usize = waltz_only.lanes.iter().map(|l| l.steps.iter().filter(|s| s.active).count()).sum();
+        let combined_hits: usize = combined.lanes.iter().map(|l| l.steps.iter().filter(|s| s.active).count()).sum();
+        assert!(
+            combined_hits >= disco_hits.max(waltz_hits),
+            "Combined Disco+Waltz hits ({combined_hits}) should merge steps from both grooves"
+        );
+        // Every active step from Disco should be active in Combined
+        for li in 0..8 {
+            for s in 0..64 {
+                if disco_only.lanes[li].steps[s].active {
+                    assert!(combined.lanes[li].steps[s].active);
+                }
+            }
+        }
+
+        // Balance tilt: -0.9 favors Kick/Bass over Hat; +0.9 favors Hat over Kick
+        let sr = 44_100.0;
+        let mut kit_low = DrumKitParams::default();
+        kit_low.set_all_model(DrumModel::Cr78);
+        kit_low.cr78.balance = -0.9;
+        let mut dm_low = DrumMachine::new(sr);
+        dm_low.trigger(DrumVoiceId::Kick, 0.9, false, false, &kit_low);
+        let mut kick_low_e = 0.0_f32;
+        for _ in 0..2048 {
+            let (l, r) = dm_low.process_sample(&kit_low);
+            kick_low_e += l * l + r * r;
+        }
+
+        let mut kit_hi = kit_low.clone();
+        kit_hi.cr78.balance = 0.9;
+        let mut dm_hi = DrumMachine::new(sr);
+        dm_hi.trigger(DrumVoiceId::Kick, 0.9, false, false, &kit_hi);
+        let mut kick_hi_e = 0.0_f32;
+        for _ in 0..2048 {
+            let (l, r) = dm_hi.process_sample(&kit_hi);
+            kick_hi_e += l * l + r * r;
+        }
+        assert!(
+            kick_low_e > kick_hi_e * 2.5,
+            "Balance -0.9 should give substantially more kick energy than +0.9 (got {kick_low_e} vs {kick_hi_e})"
+        );
+    }
+
+    #[test]
+    fn arp2600_engine_ring_mod_sh_patch_cords_and_spring_reverb_render_cleanly() {
+        use crate::dsp::Arp2600Synth;
+        use crate::model::{Arp2600Params, ArpPatchCord};
+
+        let sr = 44_100.0_f32;
+        for bank in 0..8u8 {
+            let mut synth = Arp2600Synth::new(sr);
+            let p = Arp2600Params::from_bank(bank);
+            synth.note_on(48, 0.9, true, false, &p);
+            if p.voice_mode == 1 {
+                synth.note_on(60, 0.85, false, false, &p);
+            }
+            let mut e = 0.0_f32;
+            for _ in 0..2048 {
+                let (l, r) = synth.process_stereo(&p, None, None, None, 0.0, 0.0);
+                assert!(l.is_finite() && r.is_finite() && l.abs() <= 1.6 && r.abs() <= 1.6);
+                e += l * l + r * r;
+            }
+            assert!(e > 0.01, "ARP 2600 bank {bank} produced silent output");
+        }
+
+        // Verify Ring Mod + S&H + Patch Cord + Spring Reverb measurably alter output
+        let base_p = Arp2600Params {
+            spring_reverb: 0.0,
+            ring_mod_level: 0.0,
+            patch_cords: vec![],
+            ..Arp2600Params::from_bank(0)
+        };
+        let mod_p = Arp2600Params {
+            spring_reverb: 0.65,
+            ring_mod_level: 0.85,
+            patch_cords: vec![ArpPatchCord { src: 0, dst: 4, amount: 0.85 }],
+            ..Arp2600Params::from_bank(0)
+        };
+        let mut s_base = Arp2600Synth::new(sr);
+        let mut s_mod = Arp2600Synth::new(sr);
+        s_base.note_on(48, 0.9, false, false, &base_p);
+        s_mod.note_on(48, 0.9, false, false, &mod_p);
+        let mut diff = 0.0_f32;
+        for _ in 0..2048 {
+            let (al, ar) = s_base.process_stereo(&base_p, None, None, None, 0.0, 0.0);
+            let (bl, br) = s_mod.process_stereo(&mod_p, None, None, None, 0.0, 0.0);
+            diff += (al - bl).abs() + (ar - br).abs();
+        }
+        assert!(diff > 5.0, "ARP 2600 Ring Mod / Patch Cord / Spring Reverb did not shape audio (diff={diff})");
+    }
+
+    #[test]
+    fn minimoog_overload_feedback_osc3_mod_and_filter_contour_shape_audio() {
+        use crate::dsp::MoogSynth;
+        use crate::model::{MoogParams, SynthEngine};
+
+        let sr = 44_100.0_f32;
+        let mut base = MoogParams::default();
+        base.engine = SynthEngine::Analog;
+        base.poly_mode = false;
+
+        let mut mod_p = base.clone();
+        mod_p.feedback_overload = 0.85;
+        mod_p.osc3_lfo_mode = true;
+        mod_p.mod_wheel = 0.80;
+        mod_p.mod_to_filter = true;
+        mod_p.noise_on = true;
+        mod_p.noise_pink = true;
+        mod_p.noise_level = 0.25;
+
+        let mut s_a = MoogSynth::new(sr);
+        let mut s_b = MoogSynth::new(sr);
+        s_a.note_on(36, 0.92, true, false, &base);
+        s_b.note_on(36, 0.92, true, false, &mod_p);
+        let mut diff = 0.0_f32;
+        for _ in 0..2048 {
+            let (al, ar) = s_a.process_stereo(&base);
+            let (bl, br) = s_b.process_stereo(&mod_p);
+            assert!(bl.is_finite() && br.is_finite() && bl.abs() <= 1.6 && br.abs() <= 1.6);
+            diff += (al - bl).abs() + (ar - br).abs();
+        }
+        assert!(diff > 5.0, "Minimoog feedback overload / Osc3 mod / pink noise did not shape audio (diff={diff})");
+    }
+
+    #[test]
+    fn hammond_b3_scanner_chorus_single_trigger_perc_and_expression_swell() {
+        use crate::dsp::HammondOrganSynth;
+        use crate::model::OrganParams;
+
+        let sr = 44_100.0_f32;
+        let mut org_dry = HammondOrganSynth::new(sr);
+        let mut org_c3 = HammondOrganSynth::new(sr);
+        let p_dry = OrganParams {
+            vib_on: false,
+            perc_on: false,
+            key_click: 0.0,
+            ..OrganParams::from_bank(0)
+        };
+        let p_c3 = OrganParams {
+            vib_on: true,
+            vib_mode: 5, // C3
+            vibrato_chorus: 0.85,
+            perc_on: false,
+            key_click: 0.0,
+            ..OrganParams::from_bank(0)
+        };
+        org_dry.note_on(60, 0.9, false, true);
+        org_c3.note_on(60, 0.9, false, true);
+        let mut stereo_diff = 0.0_f32;
+        let mut c3_vs_dry = 0.0_f32;
+        for _ in 0..2048 {
+            let (dl, _) = org_dry.process_stereo(&p_dry, 6000.0, 0.1, 0.002, 0.1, 0.0, 0.0);
+            let (cl, cr) = org_c3.process_stereo(&p_c3, 6000.0, 0.1, 0.002, 0.1, 0.0, 0.0);
+            stereo_diff += (cl - cr).abs();
+            c3_vs_dry += (cl - dl).abs();
+        }
+        assert!(stereo_diff > 1.0 && c3_vs_dry > 2.0, "B-3 delay-line C3 scanner did not modulate stereo signal");
+
+        // Expression swell pedal scales output energy measurably
+        let mut org_low = HammondOrganSynth::new(sr);
+        let mut org_hi = HammondOrganSynth::new(sr);
+        let p_low = OrganParams { expression: 0.15, ..OrganParams::from_bank(0) };
+        let p_hi = OrganParams { expression: 1.0, ..OrganParams::from_bank(0) };
+        org_low.note_on(60, 0.9, false, true);
+        org_hi.note_on(60, 0.9, false, true);
+        let mut e_low = 0.0_f32;
+        let mut e_hi = 0.0_f32;
+        for _ in 0..1024 {
+            let (ll, _) = org_low.process_stereo(&p_low, 6000.0, 0.25, 0.002, 0.1, 0.0, 0.0);
+            let (hl, _) = org_hi.process_stereo(&p_hi, 6000.0, 0.25, 0.002, 0.1, 0.0, 0.0);
+            e_low += ll * ll;
+            e_hi += hl * hl;
+        }
+        assert!(e_hi > e_low * 4.0, "Swell pedal should strongly scale output (e_low={e_low}, e_hi={e_hi})");
+    }
+
+    #[test]
+    fn compubeat78_extra_track_decay_and_latch_matrix_work() {
+        use crate::dsp::CompuRhythmSynth;
+        use crate::model::Cr78PanelState;
+
+        let sr = 44_100.0_f32;
+        let cr = Cr78PanelState {
+            latched_mask: (1 << 0) | (1 << 2),
+            bank_b: true,
+            metallic_beat: 0.65,
+            ..Cr78PanelState::default()
+        };
+        let mut c_short = CompuRhythmSynth::new(sr);
+        let mut c_long = CompuRhythmSynth::new(sr);
+        c_short.note_on(60, 0.95, true, 0);
+        c_long.note_on(60, 0.95, true, 0);
+        let mut tail_short = 0.0_f32;
+        let mut tail_long = 0.0_f32;
+        for i in 0..8192 {
+            let (sl, _) = c_short.process_stereo_cr78(0, 0.5, 6500.0, 0.2, 0.2, 0.10, 0.0, 0.0, &cr, 120.0, false);
+            let (ll, _) = c_long.process_stereo_cr78(0, 0.5, 6500.0, 0.2, 0.2, 1.40, 0.0, 0.0, &cr, 120.0, false);
+            assert!(sl.is_finite() && ll.is_finite());
+            if i > 4096 {
+                tail_short += sl * sl;
+                tail_long += ll * ll;
+            }
+        }
+        assert!(tail_long > tail_short * 2.0, "CompuRhythm ExtraTrack decay did not lengthen kick tail");
+    }
+
+    fn estimate_pitch_cents_err(buf: &[f32], sr: f32, target_hz: f32, start_s: f32, end_s: f32) -> f32 {
+        let i0 = (start_s * sr) as usize;
+        let i1 = ((end_s * sr) as usize).min(buf.len());
+        let win = &buf[i0..i1];
+        let min_lag = ((sr / (target_hz * 1.15)).floor() as usize).max(4);
+        let max_lag = ((sr / (target_hz * 0.85)).ceil() as usize).min(win.len() / 2);
+        let acf_at = |lag: usize| -> f32 {
+            let n = win.len() - lag;
+            let mut sum = 0.0_f32;
+            for j in 0..n {
+                sum += win[j] * win[j + lag];
+            }
+            sum / n as f32
+        };
+        let mut best_lag = min_lag;
+        let mut best_val = f32::NEG_INFINITY;
+        for lag in min_lag..=max_lag {
+            let v = acf_at(lag);
+            if v > best_val {
+                best_val = v;
+                best_lag = lag;
+            }
+        }
+        let ym = acf_at(best_lag.saturating_sub(1));
+        let y0 = best_val;
+        let yp = acf_at(best_lag + 1);
+        let denom = ym - 2.0 * y0 + yp;
+        let delta = if denom.abs() > 1e-12 {
+            (0.5 * (ym - yp) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let exact_lag = best_lag as f32 + delta;
+        let meas_hz = sr / exact_lag;
+        1200.0 * (meas_hz / target_hz).log2()
+    }
+
+    #[test]
+    fn electric_guitar_engine_is_in_tune_and_renders_all_6_rigs_cleanly() {
+        use crate::dsp::ElectricGuitarSynth;
+        let sr = 44_100.0_f32;
+
+        for bank in 0..6u8 {
+            for &(midi, target_hz) in &[(57u8, 220.0_f32), (60u8, 261.6256_f32)] {
+                let mut gtr = ElectricGuitarSynth::new(sr);
+                gtr.note_on(midi, 0.90, false, false, true, bank);
+                let mut mono = Vec::with_capacity(22_050);
+                for _ in 0..22_050 {
+                    let (l, r) = gtr.process_stereo(bank, 0.0, 4500.0, 0.22, 0.45, 0.72, 0.20, true, 0.0, 0.70);
+                    assert!(l.is_finite() && r.is_finite());
+                    mono.push(0.5 * (l + r));
+                }
+                let rms = (mono.iter().map(|s| s * s).sum::<f32>() / mono.len() as f32).sqrt();
+                assert!(rms > 0.03, "Rig {bank} midi {midi} too quiet: rms={rms:.4}");
+                let cents_err = estimate_pitch_cents_err(&mono, sr, target_hz, 0.06, 0.22);
+                assert!(
+                    cents_err.abs() < 5.0,
+                    "Rig {bank} midi {midi} out of tune by {cents_err:.2} cents"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sampler_electric_guitar_is_in_tune_at_c4() {
+        let sr = 44_100u32;
+        let (l, r) = crate::dsp::generate_builtin_sample_stereo(7, sr);
+        assert_eq!(l.len(), r.len());
+        let mono: Vec<f32> = l.iter().zip(r.iter()).map(|(a, b)| 0.5 * (a + b)).collect();
+        let rms = (mono.iter().map(|s| s * s).sum::<f32>() / mono.len() as f32).sqrt();
+        assert!(rms > 0.05, "Sampler #7 Electric Guitar too quiet: rms={rms:.4}");
+        let cents_err = estimate_pitch_cents_err(&mono, sr as f32, 261.6256, 0.06, 0.22);
+        assert!(
+            cents_err.abs() < 5.0,
+            "Sampler #7 Electric Guitar out of tune at C4 by {cents_err:.2} cents"
+        );
+    }
+
+    #[test]
+    fn compubeat78_extra_track_runs_with_transport_without_held_keys() {
+        use crate::dsp::MoogSynth;
+        use crate::model::{Cr78PanelState, MoogParams, SynthEngine};
+
+        let sr = 44_100.0_f32;
+        let mut p = MoogParams::default();
+        p.engine = SynthEngine::CompuRhythm;
+        p.engine_bank = 2; // CR-78 Auto-Pattern Synth
+        p.cr78 = Cr78PanelState {
+            latched_mask: 1 << 2,
+            pattern_playing: true,
+            ..Cr78PanelState::default()
+        };
+
+        let mut synth = MoogSynth::new(sr);
+        synth.set_bpm(120.0);
+        synth.set_transport_playing(true);
+
+        let mut energy_playing = 0.0_f32;
+        for _ in 0..22_050 {
+            let (l, r) = synth.process_stereo(&p);
+            assert!(l.is_finite() && r.is_finite());
+            energy_playing += l * l + r * r;
+        }
+        assert!(energy_playing > 0.5, "COMPUBEAT-78 should auto-play with transport active and zero held keys");
+
+        let mut p_paused = p.clone();
+        p_paused.cr78.pattern_playing = false;
+        let mut paused_synth = MoogSynth::new(sr);
+        paused_synth.set_bpm(120.0);
+        paused_synth.set_transport_playing(true);
+        let mut energy_paused = 0.0_f32;
+        for _ in 0..8192 {
+            let (l, r) = paused_synth.process_stereo(&p_paused);
+            energy_paused += l * l + r * r;
+        }
+        assert!(energy_paused < 1e-6, "Paused COMPUBEAT-78 pattern must stay silent without held keys");
+    }
+
+    #[test]
+    fn electric_guitar_sustains_past_6_seconds_when_held() {
+        use crate::dsp::ElectricGuitarSynth;
+        let sr = 44_100.0_f32;
+        let mut gtr = ElectricGuitarSynth::new(sr);
+        gtr.note_on(55, 0.92, false, false, true, 0); // G3
+        let total = (sr * 6.1) as usize;
+        let check_start = (sr * 5.5) as usize;
+        let mut tail_sq = 0.0_f32;
+        let mut tail_n = 0usize;
+        for i in 0..total {
+            let (l, r) = gtr.process_stereo(0, 0.0, 4500.0, 0.22, 0.45, 0.72, 0.20, true, 0.0, 0.70);
+            assert!(l.is_finite() && r.is_finite());
+            if i >= check_start {
+                let m = 0.5 * (l + r);
+                tail_sq += m * m;
+                tail_n += 1;
+            }
+        }
+        let tail_rms = (tail_sq / tail_n as f32).sqrt();
+        assert!(
+            tail_rms > 0.02,
+            "Held electric guitar G3 must sustain past 6s without dying out (tail_rms={tail_rms:.5})"
+        );
+    }
+
+    #[test]
+    fn live_held_notes_sustain_past_6_seconds_and_survive_sequencer_steps() {
+        use crate::model::{ExtraTrack, HardwarePanelKind, StepCount, SynthEngine};
+        let sr = 44_100.0_f32;
+        let mut proj = Project::default();
+        proj.bpm = 132.0;
+        proj.mixer.channels[TrackId::Drums.index()].mute = true;
+        proj.mixer.channels[TrackId::Moog.index()].mute = true;
+        proj.mixer.channels[TrackId::Monologue.index()].mute = true;
+
+        // Add an ExtraTrack synth with Analog engine and active sequenced steps on MoogPad + ExtraTrack
+        let mut et = ExtraTrack::default();
+        et.panel = HardwarePanelKind::MonolithD;
+        et.synth.engine = SynthEngine::Analog;
+        et.synth.amp_sustain = 0.85;
+        et.synth.poly_mode = true;
+        proj.extra_tracks.push(et);
+        let mut eseq = crate::model::MelodicTrackSeq::with_default_note(60, StepCount::Steps16);
+        eseq.steps[0].active = true;
+        eseq.steps[0].gate = 0.5;
+        eseq.steps[4].active = true;
+        eseq.steps[4].gate = 0.5;
+        proj.current_pattern_mut().extra_seqs.push(eseq);
+        proj.current_pattern_mut().moog_pad.steps[0].active = true;
+        proj.current_pattern_mut().moog_pad.steps[0].gate = 0.5;
+
+        let mut rt = Runtime::new(sr);
+        let mut tel = EngineTelemetry::default();
+
+        // Hold live G3 (55) on Tb303, live C4 (60) on MoogPad, and live G4 (67) on ExtraTrack 0
+        rt.handle_live_event(
+            LiveEvent::PlayNote {
+                track: TrackId::Tb303,
+                note: 55,
+                velocity: 0.92,
+            },
+            &proj,
+        );
+        rt.handle_live_event(
+            LiveEvent::PlayNote {
+                track: TrackId::MoogPad,
+                note: 60,
+                velocity: 0.90,
+            },
+            &proj,
+        );
+        rt.handle_live_event(
+            LiveEvent::PlayExtraNote {
+                idx: 0,
+                note: 67,
+                velocity: 0.92,
+            },
+            &proj,
+        );
+
+        let total = (sr * 6.2) as usize;
+        let check_start = (sr * 5.5) as usize;
+        let mut tail_sq = 0.0_f32;
+        let mut tail_n = 0usize;
+        for i in 0..total {
+            let (l, r) = rt.process_sample(&proj, true, false, false, 0, &mut tel);
+            assert!(l.is_finite() && r.is_finite());
+            if i >= check_start {
+                let m = 0.5 * (l + r);
+                tail_sq += m * m;
+                tail_n += 1;
+            }
+        }
+        assert!(rt.live_held_acid.contains(&55));
+        assert!(rt.live_held_pad.contains(&60));
+        assert!(rt.live_held_extra[0].contains(&67));
+        let tail_rms = (tail_sq / tail_n as f32).sqrt();
+        assert!(
+            tail_rms > 0.015,
+            "Live held notes must keep sustaining past 6s despite running sequencer steps (tail_rms={tail_rms:.5})"
+        );
+
+        rt.handle_live_event(
+            LiveEvent::ReleaseNote {
+                track: TrackId::Tb303,
+                note: 55,
+            },
+            &proj,
+        );
+        rt.handle_live_event(
+            LiveEvent::ReleaseNote {
+                track: TrackId::MoogPad,
+                note: 60,
+            },
+            &proj,
+        );
+        rt.handle_live_event(
+            LiveEvent::ReleaseExtraNote { idx: 0, note: 67 },
+            &proj,
+        );
+        assert!(rt.live_held_acid.is_empty());
+        assert!(rt.live_held_pad.is_empty());
+        assert!(rt.live_held_extra[0].is_empty());
+    }
+
+    #[test]
+    fn live_fills_and_quantized_pattern_swap_and_tape_stop_render_cleanly() {
+        let sr = 44_100.0_f32;
+        let proj = Project::default();
+        let mut rt = Runtime::new(sr);
+        let mut tel = EngineTelemetry::default();
+
+        for kind in [
+            FillKind::SnareRoll,
+            FillKind::TomRun,
+            FillKind::HatStutter,
+            FillKind::HalfBarBreak,
+            FillKind::CrashImpact,
+        ] {
+            rt.handle_live_event(LiveEvent::TriggerFillKind(kind), &proj);
+            for _ in 0..4096 {
+                let (l, r) = rt.process_sample(&proj, true, false, false, 0, &mut tel);
+                assert!(l.is_finite() && r.is_finite());
+                assert!(l.abs() <= 1.0 && r.abs() <= 1.0);
+            }
+        }
+
+        // Queue pattern swap to Bank C (index 2) and run across bar downbeat (step 16 / 32)
+        rt.handle_live_event(LiveEvent::QueuePatternSwap(Some(2)), &proj);
+        assert_eq!(rt.queued_pattern, Some(2));
+        for _ in 0..(sr as usize * 3) {
+            let (l, r) = rt.process_sample(&proj, true, false, false, 0, &mut tel);
+            assert!(l.is_finite() && r.is_finite());
+            if rt.swapped_pattern_to.is_some() {
+                break;
+            }
+        }
+        assert_eq!(rt.swapped_pattern_to, Some(2));
+        assert!(rt.queued_pattern.is_none());
+
+        // Exercise bass_cut + live_wash + tape_stop brake
+        rt.bass_cut = true;
+        rt.live_wash = true;
+        rt.tape_stop = true;
+        for _ in 0..(sr as usize) {
+            let (l, r) = rt.process_sample(&proj, true, false, false, 0, &mut tel);
+            assert!(l.is_finite() && r.is_finite());
+            assert!(l.abs() <= 1.0 && r.abs() <= 1.0);
+        }
+        assert!(rt.wash_env > 0.25);
+        assert!(rt.tape_speed < 0.05);
+    }
+
+    #[test]
+    fn tape_start_scratch_reverse_and_stutter_divisions_render_cleanly() {
+        use crate::model::StutterDivision;
+
+        let sr = 44_100.0_f32;
+        let mut proj = Project::default();
+        let mut rt = Runtime::new(sr);
+        let mut tel = EngineTelemetry::default();
+
+        // 1) Tape Start spin-up from zero -> settles cleanly to 1.0x speed
+        rt.handle_live_event(LiveEvent::TriggerTapeStart, &proj);
+        let mut saw_spinning_up = false;
+        let mut spin_energy = 0.0_f32;
+        for _ in 0..(sr as usize) {
+            let (l, r) = rt.process_sample(&proj, true, false, false, 0, &mut tel);
+            assert!(l.is_finite() && r.is_finite());
+            assert!(l.abs() <= 1.0 && r.abs() <= 1.0);
+            if tel.tape_spinning_up {
+                saw_spinning_up = true;
+            }
+            spin_energy += l * l + r * r;
+        }
+        assert!(saw_spinning_up, "TriggerTapeStart should report tape_spinning_up");
+        assert!(!tel.tape_spinning_up, "Tape Start should finish spin-up within 1.0s");
+        assert!((rt.tape_speed - 1.0).abs() < 1e-3);
+        assert!(spin_energy > 1.0, "Tape Start must render audible audio");
+
+        // 2) Selectable Stutter Divisions switched live mid-hold
+        proj.fx.repeat = 0.92;
+        for &div in &StutterDivision::ALL {
+            proj.fx.stutter_div = div;
+            let mut div_energy = 0.0_f32;
+            for _ in 0..4096 {
+                let (l, r) = rt.process_sample(&proj, true, false, false, 0, &mut tel);
+                assert!(l.is_finite() && r.is_finite());
+                assert!(l.abs() <= 1.0 && r.abs() <= 1.0);
+                div_energy += l * l + r * r;
+            }
+            assert!(div_energy > 0.05, "Stutter division {:?} must be audible", div);
+        }
+        proj.fx.repeat = 0.0;
+
+        // 3) Live Turntable Scratch
+        rt.scratch_live = true;
+        let mut scratch_energy = 0.0_f32;
+        for _ in 0..(sr as usize) {
+            let (l, r) = rt.process_sample(&proj, true, false, false, 0, &mut tel);
+            assert!(l.is_finite() && r.is_finite());
+            assert!(l.abs() <= 1.0 && r.abs() <= 1.0);
+            scratch_energy += l * l + r * r;
+        }
+        assert!(scratch_energy > 0.5, "Scratch should render audible vinyl scrub");
+        rt.scratch_live = false;
+
+        // 4) Live Master Reverse + release recovery
+        rt.reverse_live = true;
+        let mut rev_energy = 0.0_f32;
+        for _ in 0..(sr as usize) {
+            let (l, r) = rt.process_sample(&proj, true, false, false, 0, &mut tel);
+            assert!(l.is_finite() && r.is_finite());
+            assert!(l.abs() <= 1.0 && r.abs() <= 1.0);
+            rev_energy += l * l + r * r;
+        }
+        assert!(rev_energy > 0.5, "Live Reverse should render audible backward audio");
+        rt.reverse_live = false;
+        for _ in 0..2048 {
+            let (l, r) = rt.process_sample(&proj, true, false, false, 0, &mut tel);
+            assert!(l.is_finite() && r.is_finite());
+        }
     }
 }

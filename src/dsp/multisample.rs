@@ -184,7 +184,17 @@ fn collect_mp3s_recursive(
                 if lower.contains("arco-normal") || lower.contains("_normal.") {
                     score += 30;
                 }
-                if lower.contains("_forte_") {
+                if lower.starts_with("guitar_") {
+                    if lower.contains("_piano_") {
+                        score += 24;
+                    } else if lower.contains("_mezzo-piano_") {
+                        score += 20;
+                    } else if lower.contains("_mezzo-forte_") {
+                        score += 18;
+                    } else if lower.contains("_forte_") {
+                        score += 8;
+                    }
+                } else if lower.contains("_forte_") {
                     score += 20;
                 } else if lower.contains("_mezzo-forte_") {
                     score += 16;

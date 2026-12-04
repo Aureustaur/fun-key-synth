@@ -1,17 +1,25 @@
+pub mod procedural;
 pub mod project;
 pub mod sequencer;
 pub mod vibe;
 
 use serde::{Deserialize, Serialize};
 
+pub use procedural::{
+    procedural_compose_fresh, procedural_mutate_now, procedural_reroll_band, procedural_start,
+    procedural_tick_bar, ProceduralState,
+};
+
 pub use project::{
-    load_pattern, load_project, save_pattern, save_project, ArpMode, ArpParams, ArpRate,
-    DelayDivision, DropMacroConfig, DrumKitParams, DrumModel, DrumVoiceParams, EgTarget,
-    ExtraTrack, FactoryPreset, FilterEnvTrigger, FxParams, GlobalFilterMode, LfoMode, LfoTarget,
-    LfoWave, LoopMode, MidiCcMapping, MidiCcTarget, MidiSettings, MixerParams, MonologueOscWave,
-    MonologueParams, MoogParams, MoogWave, Osc2ModMode, PartyMixMode, PartyPace, Project,
-    SamplePart, SamplerMode, SamplerParams, SavedSample, SongSection, SynthEngine, Tb303Params,
-    Tb303Wave, TrackFilterParams, TrackMixerChannel, MAX_EXTRA_TRACKS,
+    load_pattern, load_project, save_pattern, save_project, Arp2600Params, ArpMode, ArpParams,
+    ArpPatchCord, ArpRate, Cr78PanelState, DelayDivision, DropMacroConfig, DrumKitParams,
+    DrumModel, DrumVoiceParams, EgTarget, ExtraTrack, FactoryPreset, FilterEnvTrigger, FxParams,
+    GlobalFilterMode, HardwarePanelKind, LeslieSpeed, LfoMode, LfoTarget, LfoWave, LoopMode,
+    MidiCcMapping, MidiCcTarget, MidiSettings, MixerParams, MonologueOscWave, MonologueParams,
+    MoogParams, MoogWave, OrganParams, Osc2ModMode, PartyMixMode, PartyPace, ProceduralConfig,
+    ProceduralStyle, Project, SamplePart, SamplerMode, SamplerParams, SavedSample, SongSection,
+    StutterDivision, SynthEngine, Tb303Params, Tb303Wave, TrackFilterParams, TrackMixerChannel,
+    MAX_EXTRA_TRACKS,
 };
 pub use sequencer::{
     detect_chord_from_notes, euclidean_rhythm, ChordType, DrumLane, DrumStep, DrumTrackSeq,
@@ -23,11 +31,14 @@ pub use vibe::{
     apply_voice_preset, arp_tones_for, auto_arrange_project_song, bass_midi_for,
     build_auto_chord_pads, build_party_song_rig, build_party_song_rig_with_reroll,
     capture_party_song_to_project, chord_symbol, default_vibe_sections, generate_auto_beat,
-    generate_extra_track_seq, generate_melodic_tracks, generate_philharmonia_track_seq,
-    party_crate_vibes, party_palette_label, party_song_title, pick_party_vibe,
-    pick_party_vibe_crate, progression_at, vibe_neighbors, vibe_progressions, voice_led_chord,
-    voice_led_chord_near, voice_preset_category, voice_preset_names, AutoChordPad,
-    ChordProgression, ChordSlot, PartySongRig, Vibe, PROGRESSIONS,
+    generate_classic_drum_pattern, generate_combined_classic_drum_pattern,
+    generate_drum_machine_preset, generate_extra_track_seq, generate_melodic_tracks,
+    generate_philharmonia_track_seq, inject_cr78_manual_fill, party_crate_vibes,
+    party_palette_label, party_song_title, pick_party_vibe, pick_party_vibe_crate, progression_at,
+    vibe_neighbors, vibe_progressions, voice_led_chord, voice_led_chord_near,
+    voice_preset_category, voice_preset_names, AutoChordPad, ChordProgression, ChordSlot,
+    ClassicDrumPattern, PartySongRig, Vibe, DRUM_PRESET_NAMES_808, DRUM_PRESET_NAMES_909,
+    DRUM_PRESET_NAMES_LINN, PROGRESSIONS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -5,7 +5,8 @@ use crate::model::{midi_to_hz, MoogParams, MoogWave, MotionLocks, SynthEngine};
 
 use super::{
     one_pole_coeff, osc_analog_pulse, osc_analog_saw, osc_sub_warm, osc_tri_aa, osc_trisaw,
-    soft_ceiling, soft_tanh, AdsrEnv, AmpCabSim, AnalogDrift, FmSynth, MoogLadderFilter,
+    soft_ceiling, soft_tanh, AdsrEnv, AmpCabSim, AnalogDrift, Arp2600Synth, CompuRhythmSynth,
+    ElectricGuitarSynth, FmSynth, HammondOrganSynth, LeslieRotary, MoogLadderFilter,
     MultiSampleSynth, SoundFontBank, SoundFontSynth, StereoPhaser, WavetableSynth, Xorshift32,
 };
 
@@ -53,6 +54,13 @@ struct MoogVoice {
     svt_hp: f32,
     svt_lp: f32,
     svt_dc: f32,
+    pink_b0: f32,
+    pink_b1: f32,
+    pink_b2: f32,
+    fb_l: f32,
+    fb_r: f32,
+    fb_lp_l: f32,
+    fb_lp_r: f32,
 }
 
 impl MoogVoice {
@@ -98,6 +106,13 @@ impl MoogVoice {
             svt_hp: 0.0,
             svt_lp: 0.0,
             svt_dc: 0.0,
+            pink_b0: 0.0,
+            pink_b1: 0.0,
+            pink_b2: 0.0,
+            fb_l: 0.0,
+            fb_r: 0.0,
+            fb_lp_l: 0.0,
+            fb_lp_r: 0.0,
         }
     }
 
@@ -123,13 +138,27 @@ pub struct MoogSynth {
     slew_cutoff: f32,
     slew_res: f32,
     slew_drive: f32,
+    slew_leslie_mix: f32,
+    prev_out_l: f32,
+    prev_out_r: f32,
+    fade_out_l: f32,
+    fade_out_r: f32,
+    xfade_rem: usize,
+    xfade_total: usize,
     active_engine: SynthEngine,
     fm: FmSynth,
     wt: WavetableSynth,
     ms: MultiSampleSynth,
     sf2: SoundFontSynth,
+    organ: HammondOrganSynth,
+    compu: CompuRhythmSynth,
+    arp2600: Box<Arp2600Synth>,
+    guitar: Box<ElectricGuitarSynth>,
+    bpm: f32,
+    transport_playing: bool,
     phaser: StereoPhaser,
     amp_cab: AmpCabSim,
+    leslie: LeslieRotary,
 }
 
 impl MoogSynth {
@@ -148,13 +177,27 @@ impl MoogSynth {
             slew_cutoff: 1350.0,
             slew_res: 0.36,
             slew_drive: 0.30,
+            slew_leslie_mix: 0.0,
+            prev_out_l: 0.0,
+            prev_out_r: 0.0,
+            fade_out_l: 0.0,
+            fade_out_r: 0.0,
+            xfade_rem: 0,
+            xfade_total: ((sr * 0.025).round() as usize).max(64),
             active_engine: SynthEngine::Analog,
             fm: FmSynth::new(sr),
             wt: WavetableSynth::new(sr),
             ms: MultiSampleSynth::new(sr),
             sf2: SoundFontSynth::new(sr),
+            organ: HammondOrganSynth::new(sr),
+            compu: CompuRhythmSynth::new(sr),
+            arp2600: Box::new(Arp2600Synth::new(sr)),
+            guitar: Box::new(ElectricGuitarSynth::new(sr)),
+            bpm: 120.0,
+            transport_playing: false,
             phaser: StereoPhaser::new(sr),
             amp_cab: AmpCabSim::new(sr),
+            leslie: LeslieRotary::new(sr),
         }
     }
 
@@ -167,12 +210,35 @@ impl MoogSynth {
         self.wt.set_sample_rate(self.sample_rate);
         self.ms.set_sample_rate(self.sample_rate);
         self.sf2.set_sample_rate(self.sample_rate);
+        self.organ.set_sample_rate(self.sample_rate);
+        self.compu.set_sample_rate(self.sample_rate);
+        self.arp2600.set_sample_rate(self.sample_rate);
+        self.guitar.set_sample_rate(self.sample_rate);
         self.phaser.set_sample_rate(self.sample_rate);
         self.amp_cab.set_sample_rate(self.sample_rate);
+        self.xfade_total = ((self.sample_rate * 0.025).round() as usize).max(64);
+        self.leslie.set_sample_rate(self.sample_rate);
+    }
+
+    #[inline]
+    fn begin_engine_crossfade(&mut self, next_engine: SynthEngine) {
+        self.fade_out_l = self.prev_out_l;
+        self.fade_out_r = self.prev_out_r;
+        self.xfade_rem = self.xfade_total;
+        self.all_notes_off();
+        self.active_engine = next_engine;
     }
 
     pub fn set_soundfont_bank(&mut self, bank: Option<Arc<SoundFontBank>>) -> Option<Arc<SoundFontBank>> {
         self.sf2.set_bank(bank)
+    }
+
+    pub fn set_bpm(&mut self, bpm: f32) {
+        self.bpm = bpm.clamp(40.0, 260.0);
+    }
+
+    pub fn set_transport_playing(&mut self, playing: bool) {
+        self.transport_playing = playing;
     }
 
     pub fn set_motion_locks(&mut self, motion: MotionLocks) {
@@ -191,8 +257,7 @@ impl MoogSynth {
 
     pub fn note_on(&mut self, note: u8, velocity: f32, accent: bool, slide: bool, params: &MoogParams) {
         if params.engine != self.active_engine {
-            self.all_notes_off();
-            self.active_engine = params.engine;
+            self.begin_engine_crossfade(params.engine);
         }
         match params.engine {
             SynthEngine::FmDx7 => {
@@ -209,6 +274,22 @@ impl MoogSynth {
             }
             SynthEngine::SoundFont => {
                 self.sf2.note_on(note, velocity, params.poly_mode, params.engine_bank as usize);
+                return;
+            }
+            SynthEngine::HammondOrgan => {
+                self.organ.note_on(note, velocity, accent, params.poly_mode);
+                return;
+            }
+            SynthEngine::CompuRhythm => {
+                self.compu.note_on(note, velocity, accent, params.engine_bank);
+                return;
+            }
+            SynthEngine::Arp2600 => {
+                self.arp2600.note_on(note, velocity, accent, slide, &params.arp2600);
+                return;
+            }
+            SynthEngine::ElectricGuitar => {
+                self.guitar.note_on(note, velocity, accent, slide, params.poly_mode, params.engine_bank);
                 return;
             }
             SynthEngine::Analog => {}
@@ -296,6 +377,10 @@ impl MoogSynth {
         self.wt.note_off(note);
         self.ms.note_off(note);
         self.sf2.note_off(note);
+        self.organ.note_off(note);
+        self.compu.note_off(note);
+        self.arp2600.note_off(note);
+        self.guitar.note_off(note);
     }
 
     pub fn all_notes_off(&mut self) {
@@ -308,6 +393,10 @@ impl MoogSynth {
         self.wt.all_notes_off();
         self.ms.all_notes_off();
         self.sf2.all_notes_off();
+        self.organ.all_notes_off();
+        self.compu.all_notes_off();
+        self.arp2600.all_notes_off();
+        self.guitar.all_notes_off();
     }
 
     pub fn active_voice_count(&self) -> usize {
@@ -316,6 +405,10 @@ impl MoogSynth {
             + self.wt.active_voice_count()
             + self.ms.active_voice_count()
             + self.sf2.active_voice_count()
+            + self.organ.active_voice_count()
+            + self.compu.active_voice_count()
+            + self.arp2600.active_voice_count()
+            + self.guitar.active_voice_count()
     }
 
     #[cfg(test)]
@@ -346,12 +439,11 @@ impl MoogSynth {
         self.slew_drive += slew * (target_drive - self.slew_drive);
 
         if params.engine != self.active_engine {
-            self.all_notes_off();
-            self.active_engine = params.engine;
+            self.begin_engine_crossfade(params.engine);
         }
         match params.engine {
             SynthEngine::FmDx7 => {
-                return self.fm.process_stereo(
+                let (l, r) = self.fm.process_stereo(
                     params.engine_bank,
                     params.engine_morph,
                     self.slew_cutoff,
@@ -367,9 +459,10 @@ impl MoogSynth {
                     params.phaser_mix,
                     params.amp_cab,
                 );
+                return self.finalize_output(l, r, params);
             }
             SynthEngine::Wavetable => {
-                return self.wt.process_stereo(
+                let (l, r) = self.wt.process_stereo(
                     params.engine_bank,
                     params.engine_morph,
                     self.slew_cutoff,
@@ -389,9 +482,10 @@ impl MoogSynth {
                     params.phaser_mix,
                     params.amp_cab,
                 );
+                return self.finalize_output(l, r, params);
             }
             SynthEngine::PhilharmoniaD50 => {
-                return self.ms.process_stereo(
+                let (l, r) = self.ms.process_stereo(
                     params.engine_bank,
                     params.engine_morph,
                     self.slew_cutoff,
@@ -405,15 +499,74 @@ impl MoogSynth {
                     params.phaser_mix,
                     params.amp_cab,
                 );
+                return self.finalize_output(l, r, params);
             }
             SynthEngine::SoundFont => {
-                return self.sf2.process_stereo(
+                let (l, r) = self.sf2.process_stereo(
                     self.slew_cutoff,
                     self.slew_res,
                     self.slew_drive,
                     params.phaser_mix,
                     params.amp_cab,
                 );
+                return self.finalize_output(l, r, params);
+            }
+            SynthEngine::HammondOrgan => {
+                let (l, r) = self.organ.process_stereo(
+                    &params.organ,
+                    self.slew_cutoff,
+                    self.slew_drive,
+                    params.amp_attack,
+                    params.amp_release,
+                    params.phaser_mix,
+                    params.amp_cab,
+                );
+                return self.finalize_output(l, r, params);
+            }
+            SynthEngine::CompuRhythm => {
+                let (l, r) = self.compu.process_stereo_cr78(
+                    params.engine_bank,
+                    params.engine_morph,
+                    self.slew_cutoff,
+                    self.slew_res,
+                    self.slew_drive,
+                    params.amp_decay,
+                    params.phaser_mix,
+                    params.amp_cab,
+                    &params.cr78,
+                    self.bpm,
+                    self.transport_playing,
+                );
+                return self.finalize_output(l, r, params);
+            }
+            SynthEngine::Arp2600 => {
+                let (l, r) = self.arp2600.process_stereo(
+                    &params.arp2600,
+                    self.motion_cutoff.map(|n| 35.0 * (16000.0_f32 / 35.0).powf(n.clamp(0.0, 1.0))),
+                    self.motion_res,
+                    self.motion_drive,
+                    params.phaser_mix,
+                    params.amp_cab,
+                );
+                return self.finalize_output(l, r, params);
+            }
+            SynthEngine::ElectricGuitar => {
+                let (mut l, mut r) = self.guitar.process_stereo(
+                    params.engine_bank,
+                    params.engine_morph,
+                    self.slew_cutoff,
+                    self.slew_res,
+                    self.slew_drive,
+                    params.amp_decay,
+                    params.amp_release,
+                    params.poly_mode,
+                    params.phaser_mix,
+                    params.amp_cab,
+                );
+                if params.phaser_mix > 0.002 {
+                    (l, r) = self.phaser.process_stereo(l, r, params.phaser_mix);
+                }
+                return self.finalize_output(l, r, params);
             }
             SynthEngine::Analog => {}
         }
@@ -425,6 +578,8 @@ impl MoogSynth {
 
         let dc_alpha = one_pole_coeff(20.0, sr);
         let side_hp_alpha = one_pole_coeff(150.0, sr);
+        let fb_lp_alpha = one_pole_coeff(3500.0, sr);
+        let bend_semi = params.pitch_bend.clamp(-1.0, 1.0) * 2.0;
 
         let mut mix_l = 0.0_f32;
         let mut mix_r = 0.0_f32;
@@ -436,8 +591,10 @@ impl MoogSynth {
             }
             let eff_glide = if v.slide_active {
                 params.glide.max(0.045)
-            } else {
+            } else if params.glide_on {
                 params.glide
+            } else {
+                0.0
             };
             if eff_glide <= 0.005 {
                 v.current_midi = v.target_midi;
@@ -447,17 +604,19 @@ impl MoogSynth {
             }
             v.note_age_s += 1.0 / sr;
             let env_tol = if params.poly_mode { v.env_rate_tol } else { 1.0 };
+            let eff_filt_rel = if params.decay_switch { params.filt_release } else { 0.009 };
+            let eff_amp_rel = if params.decay_switch { params.amp_release } else { 0.009 };
             let f_env = v.filt_env.next(
                 params.filt_attack * env_tol,
                 params.filt_decay * env_tol,
                 params.filt_sustain,
-                params.filt_release,
+                eff_filt_rel,
             );
             let a_env = v.amp_env.next(
                 params.amp_attack,
                 params.amp_decay,
                 params.amp_sustain,
-                params.amp_release,
+                eff_amp_rel,
             );
 
             if !v.amp_env.is_active() {
@@ -483,28 +642,79 @@ impl MoogSynth {
             } else {
                 1.0
             };
-            let base_midi =
-                v.current_midi + pitch_mod_semi * vib_bloom + drift_cents * 0.01 + pitch_punch;
+            let base_midi = v.current_midi
+                + bend_semi
+                + pitch_mod_semi * vib_bloom
+                + drift_cents * 0.01
+                + pitch_punch;
 
-            let f1 = midi_to_hz(base_midi).clamp(16.0, sr * 0.42);
-            let d2_cents = params.osc2_detune * detune_scale;
+            // Noise source (White or 3-pole Pink)
+            let white = self.rng.next_bipolar();
+            v.pink_b0 = 0.99765 * v.pink_b0 + white * 0.0990460;
+            v.pink_b1 = 0.96300 * v.pink_b1 + white * 0.2965164;
+            v.pink_b2 = 0.57000 * v.pink_b2 + white * 1.0526913;
+            let pink = (v.pink_b0 + v.pink_b1 + v.pink_b2 + white * 0.1848) * 0.25;
+            let noise_raw = if params.noise_pink { pink * 1.35 } else { white };
+            let noise = if params.noise_on {
+                noise_raw * params.noise_level
+            } else {
+                0.0
+            };
+
+            // Osc 3 (Audio or LO/LFO mode, optional keyboard tracking)
             let d3_cents = params.osc3_detune * detune_scale;
-            let f2 = midi_to_hz(base_midi + params.osc2_octave as f32 * 12.0 + d2_cents / 100.0)
+            let dt3 = if params.osc3_lfo_mode {
+                let lfo_hz = (0.18
+                    * 2.0_f32.powf((params.osc3_octave as f32 + 2.0) * 1.45 + d3_cents / 25.0))
+                .clamp(0.1, 35.0);
+                lfo_hz / sr
+            } else {
+                let key3 = if params.osc3_kbd_ctrl { base_midi } else { 48.0 };
+                midi_to_hz(key3 + params.osc3_octave as f32 * 12.0 + d3_cents / 100.0)
+                    .clamp(16.0, sr * 0.42)
+                    / sr
+            };
+            v.phase3 = (v.phase3 + dt3).fract();
+            let o3_raw = sample_moog_wave(params.osc3_wave, v.phase3, dt3, pwm_mod);
+
+            // Minimoog Modulation Bus: Osc 3 / Noise crossfade -> Mod Wheel -> Pitch & Filter
+            let mod_sig =
+                o3_raw * (1.0 - params.mod_mix.clamp(0.0, 1.0)) + noise_raw * params.mod_mix.clamp(0.0, 1.0);
+            let mod_depth = params.mod_wheel.clamp(0.0, 1.0);
+            let osc_mod_semi = if params.mod_to_osc {
+                mod_sig * mod_depth * 5.0
+            } else {
+                0.0
+            };
+            let filt_mod_oct = if params.mod_to_filter {
+                mod_sig * mod_depth * 3.0
+            } else {
+                0.0
+            };
+
+            let f1 = midi_to_hz(base_midi + params.osc1_octave as f32 * 12.0 + osc_mod_semi)
                 .clamp(16.0, sr * 0.42);
-            let f3 = midi_to_hz(base_midi + params.osc3_octave as f32 * 12.0 + d3_cents / 100.0)
-                .clamp(16.0, sr * 0.42);
+            let d2_cents = params.osc2_detune * detune_scale;
+            let f2 = midi_to_hz(
+                base_midi + params.osc2_octave as f32 * 12.0 + d2_cents / 100.0 + osc_mod_semi,
+            )
+            .clamp(16.0, sr * 0.42);
 
             let dt1 = f1 / sr;
             let dt2 = f2 / sr;
-            let dt3 = f3 / sr;
             v.phase1 = (v.phase1 + dt1).fract();
             v.phase2 = (v.phase2 + dt2).fract();
-            v.phase3 = (v.phase3 + dt3).fract();
 
-            let o1 = sample_moog_wave(params.osc1_wave, v.phase1, dt1, pwm_mod) * params.osc1_level;
-            let o2 = sample_moog_wave(params.osc2_wave, v.phase2, dt2, pwm_mod) * params.osc2_level;
-            let o3 = sample_moog_wave(params.osc3_wave, v.phase3, dt3, pwm_mod) * params.osc3_level;
-            let noise = self.rng.next_bipolar() * params.noise_level;
+            let o1_lvl = if params.osc1_on { params.osc1_level } else { 0.0 };
+            let o2_lvl = if params.osc2_on { params.osc2_level } else { 0.0 };
+            let o3_lvl = if params.osc3_on && !params.osc3_lfo_mode {
+                params.osc3_level
+            } else {
+                0.0
+            };
+            let o1 = sample_moog_wave(params.osc1_wave, v.phase1, dt1, pwm_mod) * o1_lvl;
+            let o2 = sample_moog_wave(params.osc2_wave, v.phase2, dt2, pwm_mod) * o2_lvl;
+            let o3 = o3_raw * o3_lvl;
 
             let key_oct = ((v.current_midi - 48.0) / 12.0) * params.key_track;
             let env_oct = (params.env_amount + v.accent * 0.5) * f_env * 4.5;
@@ -512,18 +722,17 @@ impl MoogSynth {
             let cutoff_hz = self.slew_cutoff
                 * v.cutoff_tol
                 * (1.0 + therm * 0.018)
-                * 2.0_f32.powf(key_oct + env_oct + vel_oct + filt_lfo_oct);
+                * 2.0_f32.powf(key_oct + env_oct + vel_oct + filt_lfo_oct + filt_mod_oct);
             let pre_gain = 0.65 + self.slew_drive * 1.65;
-            let weight_norm = (params.osc1_level + params.osc2_level + params.osc3_level + 0.35)
-                .max(1.0)
-                .sqrt();
+            let weight_norm = (o1_lvl + o2_lvl + o3_lvl + 0.35).max(1.0).sqrt();
+            let fb_amt = params.feedback_overload.clamp(0.0, 1.0) * 1.15;
 
             if !params.poly_mode {
                 // Mono Bass Mode: phase-coherent center sub + wound-string pluck bite + VCO->VCF FM + stereo detune
                 let dt_sub = (f1 * 0.5).clamp(16.0, sr * 0.42) / sr;
                 v.sub_phase = (v.sub_phase + dt_sub).fract();
-                let has_sub_osc = (params.osc2_octave < 0 && params.osc2_level > 0.25)
-                    || (params.osc3_octave < 0 && params.osc3_level > 0.25);
+                let has_sub_osc = (params.osc2_octave < 0 && o2_lvl > 0.25)
+                    || (params.osc3_octave < 0 && o3_lvl > 0.25);
                 let sub_gain = if has_sub_osc { 0.16 } else { 0.26 };
                 let sub = osc_sub_warm(v.sub_phase) * sub_gain;
 
@@ -538,10 +747,22 @@ impl MoogSynth {
                 };
 
                 let spread = (d2_cents.abs().max(d3_cents.abs()) / 24.0).clamp(0.0, 0.32);
-                let in_l = (o1 + sub + pluck_bite + o2 * (1.0 + spread) + o3 * (1.0 - spread) + noise)
-                    / weight_norm;
-                let in_r = (o1 + sub + pluck_bite + o2 * (1.0 - spread) + o3 * (1.0 + spread) + noise)
-                    / weight_norm;
+                let in_l = (o1
+                    + sub
+                    + pluck_bite
+                    + o2 * (1.0 + spread)
+                    + o3 * (1.0 - spread)
+                    + noise)
+                    / weight_norm
+                    + v.fb_l * fb_amt;
+                let in_r = (o1
+                    + sub
+                    + pluck_bite
+                    + o2 * (1.0 - spread)
+                    + o3 * (1.0 + spread)
+                    + noise)
+                    / weight_norm
+                    + v.fb_r * fb_amt;
 
                 let asym = (self.slew_drive - 0.55).max(0.0) * 0.14;
                 let mix_sum_l = 1.8 * soft_tanh((in_l * pre_gain + asym * in_l * in_l) / 1.8);
@@ -560,6 +781,11 @@ impl MoogSynth {
                 v.dc_r += dc_alpha * (fr - v.dc_r);
                 let cl = fl - v.dc_l;
                 let cr = fr - v.dc_r;
+
+                v.fb_lp_l += fb_lp_alpha * (cl - v.fb_lp_l);
+                v.fb_lp_r += fb_lp_alpha * (cr - v.fb_lp_r);
+                v.fb_l = soft_tanh(v.fb_lp_l);
+                v.fb_r = soft_tanh(v.fb_lp_r);
 
                 // Lock < 150 Hz bass center mono so club sub hits dead-center
                 let mid = (cl + cr) * 0.5;
@@ -588,18 +814,25 @@ impl MoogSynth {
                 let unison_on = d2_cents.abs() >= 3.0 || d3_cents.abs() >= 3.0;
                 let (in_l, in_r) = if unison_on {
                     let spread_d = d2_cents.abs().max(6.0);
-                    let f1_b = midi_to_hz(base_midi + (spread_d * 0.55) / 100.0).clamp(16.0, sr * 0.42);
-                    let f1_c = midi_to_hz(base_midi - (spread_d * 0.55) / 100.0).clamp(16.0, sr * 0.42);
+                    let f1_b = midi_to_hz(base_midi + params.osc1_octave as f32 * 12.0 + (spread_d * 0.55) / 100.0 + osc_mod_semi)
+                        .clamp(16.0, sr * 0.42);
+                    let f1_c = midi_to_hz(base_midi + params.osc1_octave as f32 * 12.0 - (spread_d * 0.55) / 100.0 + osc_mod_semi)
+                        .clamp(16.0, sr * 0.42);
                     let f2_b = midi_to_hz(
-                        base_midi + params.osc2_octave as f32 * 12.0 + (-d2_cents * 1.35) / 100.0,
+                        base_midi + params.osc2_octave as f32 * 12.0 + (-d2_cents * 1.35) / 100.0 + osc_mod_semi,
                     )
                     .clamp(16.0, sr * 0.42);
-                    let f3_b = midi_to_hz(
-                        base_midi
-                            + params.osc3_octave as f32 * 12.0
-                            + (d3_cents * 1.35 + 6.0) / 100.0,
-                    )
-                    .clamp(16.0, sr * 0.42);
+                    let f3_b = if params.osc3_lfo_mode {
+                        f2
+                    } else {
+                        let key3 = if params.osc3_kbd_ctrl { base_midi } else { 48.0 };
+                        midi_to_hz(
+                            key3
+                                + params.osc3_octave as f32 * 12.0
+                                + (d3_cents * 1.35 + 6.0) / 100.0,
+                        )
+                        .clamp(16.0, sr * 0.42)
+                    };
                     let dt1b = f1_b / sr;
                     let dt1c = f1_c / sr;
                     let dt2b = f2_b / sr;
@@ -608,17 +841,17 @@ impl MoogSynth {
                     v.phase1_c = (v.phase1_c + dt1c).fract();
                     v.phase2_b = (v.phase2_b + dt2b).fract();
                     v.phase3_b = (v.phase3_b + dt3b).fract();
-                    let o1b = sample_moog_wave(params.osc1_wave, v.phase1_b, dt1b, pwm_mod) * params.osc1_level;
-                    let o1c = sample_moog_wave(params.osc1_wave, v.phase1_c, dt1c, pwm_mod) * params.osc1_level;
-                    let o2b = sample_moog_wave(params.osc2_wave, v.phase2_b, dt2b, pwm_mod) * params.osc2_level;
-                    let o3b = sample_moog_wave(params.osc3_wave, v.phase3_b, dt3b, pwm_mod) * params.osc3_level;
+                    let o1b = sample_moog_wave(params.osc1_wave, v.phase1_b, dt1b, pwm_mod) * o1_lvl;
+                    let o1c = sample_moog_wave(params.osc1_wave, v.phase1_c, dt1c, pwm_mod) * o1_lvl;
+                    let o2b = sample_moog_wave(params.osc2_wave, v.phase2_b, dt2b, pwm_mod) * o2_lvl;
+                    let o3b = sample_moog_wave(params.osc3_wave, v.phase3_b, dt3b, pwm_mod) * o3_lvl;
                     let norm_u = weight_norm * 1.35;
-                    let l = (o1 * 0.72 + o1b * 0.65 + o1c * 0.28 + o2 * 0.76 + o2b * 0.34 + o3 * 0.38 + o3b * 0.74 + noise) / norm_u;
-                    let r = (o1 * 0.72 + o1b * 0.28 + o1c * 0.65 + o2 * 0.34 + o2b * 0.76 + o3 * 0.74 + o3b * 0.38 + noise) / norm_u;
+                    let l = (o1 * 0.72 + o1b * 0.65 + o1c * 0.28 + o2 * 0.76 + o2b * 0.34 + o3 * 0.38 + o3b * 0.74 + noise) / norm_u + v.fb_l * fb_amt;
+                    let r = (o1 * 0.72 + o1b * 0.28 + o1c * 0.65 + o2 * 0.34 + o2b * 0.76 + o3 * 0.74 + o3b * 0.38 + noise) / norm_u + v.fb_r * fb_amt;
                     (l, r)
                 } else {
                     let mono = (o1 + o2 + o3 + noise) / weight_norm;
-                    (mono, mono)
+                    (mono + v.fb_l * fb_amt, mono + v.fb_r * fb_amt)
                 };
 
                 let mix_sum_l = 1.8 * soft_tanh(in_l * pre_gain / 1.8);
@@ -635,6 +868,11 @@ impl MoogSynth {
                 v.dc_r += dc_alpha * (fr - v.dc_r);
                 let cl = fl - v.dc_l;
                 let cr = fr - v.dc_r;
+
+                v.fb_lp_l += fb_lp_alpha * (cl - v.fb_lp_l);
+                v.fb_lp_r += fb_lp_alpha * (cr - v.fb_lp_r);
+                v.fb_l = soft_tanh(v.fb_lp_l);
+                v.fb_r = soft_tanh(v.fb_lp_r);
 
                 let p = (v.voice_pan + 1.0) * 0.5;
                 let pan_l = (1.0 - p).sqrt() * 1.4142;
@@ -660,7 +898,45 @@ impl MoogSynth {
         }
 
         // Output stage: linear in the normal range, gentle soft-knee ceiling at extremes.
-        (soft_ceiling(mix_l, 1.6, 0.4), soft_ceiling(mix_r, 1.6, 0.4))
+        self.finalize_output(
+            soft_ceiling(mix_l, 1.6, 0.4),
+            soft_ceiling(mix_r, 1.6, 0.4),
+            params,
+        )
+    }
+
+    #[inline]
+    fn finalize_output(&mut self, l: f32, r: f32, params: &MoogParams) -> (f32, f32) {
+        let slew = one_pole_coeff(35.0, self.sample_rate);
+        self.slew_leslie_mix += slew * (params.leslie_mix.clamp(0.0, 1.0) - self.slew_leslie_mix);
+        let (mut ol, mut or) = if self.slew_leslie_mix > 0.002 {
+            let horn_bal = if params.engine == SynthEngine::HammondOrgan {
+                params.organ.horn_balance
+            } else {
+                0.5
+            };
+            let (ll, lr) = self.leslie.process_stereo_balanced(
+                l,
+                r,
+                self.slew_leslie_mix,
+                params.leslie_speed,
+                horn_bal,
+            );
+            (soft_ceiling(ll, 1.6, 0.4), soft_ceiling(lr, 1.6, 0.4))
+        } else {
+            (l, r)
+        };
+        if self.xfade_rem > 0 && self.xfade_total > 0 {
+            let t = self.xfade_rem as f32 / self.xfade_total as f32;
+            let new_g = 1.0 - t;
+            let old_g = t * (-3.5 * new_g).exp();
+            ol = ol * new_g + self.fade_out_l * old_g;
+            or = or * new_g + self.fade_out_r * old_g;
+            self.xfade_rem -= 1;
+        }
+        self.prev_out_l = ol;
+        self.prev_out_r = or;
+        (ol, or)
     }
 }
 

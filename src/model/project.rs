@@ -13,6 +13,72 @@ fn default_stereo_width() -> f32 {
     1.0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum HardwarePanelKind {
+    #[default]
+    Auto,
+    Patch2600,
+    TonewheelB88,
+    MonolithD,
+    CompuBeat78,
+    GuitarAmp,
+}
+
+impl HardwarePanelKind {
+    pub const LOADABLE: [HardwarePanelKind; 5] = [
+        HardwarePanelKind::Patch2600,
+        HardwarePanelKind::TonewheelB88,
+        HardwarePanelKind::MonolithD,
+        HardwarePanelKind::CompuBeat78,
+        HardwarePanelKind::GuitarAmp,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            HardwarePanelKind::Auto => "Auto",
+            HardwarePanelKind::Patch2600 => "PATCH-2600",
+            HardwarePanelKind::TonewheelB88 => "TONEWHEEL B-88",
+            HardwarePanelKind::MonolithD => "MONOLITH-D",
+            HardwarePanelKind::CompuBeat78 => "COMPUBEAT-78",
+            HardwarePanelKind::GuitarAmp => "TUBE STACK-59",
+        }
+    }
+
+    pub const fn short_badge(self) -> &'static str {
+        match self {
+            HardwarePanelKind::Auto => "SYN",
+            HardwarePanelKind::Patch2600 => "2600",
+            HardwarePanelKind::TonewheelB88 => "B-88",
+            HardwarePanelKind::MonolithD => "D",
+            HardwarePanelKind::CompuBeat78 => "CB78",
+            HardwarePanelKind::GuitarAmp => "GTR",
+        }
+    }
+
+    pub const fn tagline(self) -> &'static str {
+        match self {
+            HardwarePanelKind::Auto => "Auto-matched hardware panel",
+            HardwarePanelKind::Patch2600 => "Semi-Modular Analog Synthesizer + Sequencer 1601",
+            HardwarePanelKind::TonewheelB88 => "9-Drawbar Console Organ + Leslie 122 Cabinet",
+            HardwarePanelKind::MonolithD => "Discrete 3-Oscillator Ladder Synth",
+            HardwarePanelKind::CompuBeat78 => "Vintage CompuRhythm & Drum Machine",
+            HardwarePanelKind::GuitarAmp => {
+                "Physical-Modeled Electric Guitar + 12AX7 Tube Amp & 4×12 Cab"
+            }
+        }
+    }
+
+    pub const fn accent_rgb(self) -> [u8; 3] {
+        match self {
+            HardwarePanelKind::Auto | HardwarePanelKind::MonolithD => [104, 198, 255],
+            HardwarePanelKind::Patch2600 => [238, 136, 44],
+            HardwarePanelKind::TonewheelB88 => [242, 184, 88],
+            HardwarePanelKind::CompuBeat78 => [245, 142, 88],
+            HardwarePanelKind::GuitarAmp => [232, 168, 74],
+        }
+    }
+}
+
 /// A user-added dynamic polyphonic/monophonic synth track in the mix (tracks 7..=16).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -20,6 +86,8 @@ pub struct ExtraTrack {
     pub name: String,
     pub preset_idx: usize,
     pub synth: MoogParams,
+    #[serde(default)]
+    pub panel: HardwarePanelKind,
     #[serde(default)]
     pub filter: TrackFilterParams,
     pub volume: f32,
@@ -33,6 +101,22 @@ pub struct ExtraTrack {
     pub color: [u8; 3],
 }
 
+impl ExtraTrack {
+    pub fn resolved_panel(&self) -> HardwarePanelKind {
+        if self.panel != HardwarePanelKind::Auto {
+            self.panel
+        } else {
+            match self.synth.engine {
+                SynthEngine::Arp2600 => HardwarePanelKind::Patch2600,
+                SynthEngine::HammondOrgan => HardwarePanelKind::TonewheelB88,
+                SynthEngine::CompuRhythm => HardwarePanelKind::CompuBeat78,
+                SynthEngine::ElectricGuitar => HardwarePanelKind::GuitarAmp,
+                _ => HardwarePanelKind::MonolithD,
+            }
+        }
+    }
+}
+
 impl Default for ExtraTrack {
     fn default() -> Self {
         let mut synth = MoogParams::default();
@@ -41,6 +125,7 @@ impl Default for ExtraTrack {
             name: "Synth Layer".to_string(),
             preset_idx: 4, // 70s String Synth
             synth,
+            panel: HardwarePanelKind::Auto,
             filter: TrackFilterParams::default(),
             volume: 0.52,
             pan: 0.0,
@@ -121,6 +206,90 @@ impl MoogWave {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum LeslieSpeed {
+    Brake,
+    #[default]
+    Slow,
+    Fast,
+}
+
+impl LeslieSpeed {
+    pub const ALL: [LeslieSpeed; 3] = [LeslieSpeed::Brake, LeslieSpeed::Slow, LeslieSpeed::Fast];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            LeslieSpeed::Brake => "Brake",
+            LeslieSpeed::Slow => "Slow (Chorale)",
+            LeslieSpeed::Fast => "Fast (Tremolo)",
+        }
+    }
+
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            LeslieSpeed::Brake => "Brake",
+            LeslieSpeed::Slow => "Slow",
+            LeslieSpeed::Fast => "Fast",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ProceduralStyle {
+    #[default]
+    AnythingGoes,
+    VintageOrganCr78,
+    AcidElectro,
+    LofiChamber,
+    UnhingedChaos,
+}
+
+impl ProceduralStyle {
+    pub const ALL: [ProceduralStyle; 5] = [
+        ProceduralStyle::AnythingGoes,
+        ProceduralStyle::VintageOrganCr78,
+        ProceduralStyle::AcidElectro,
+        ProceduralStyle::LofiChamber,
+        ProceduralStyle::UnhingedChaos,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            ProceduralStyle::AnythingGoes => "Anything Goes",
+            ProceduralStyle::VintageOrganCr78 => "Vintage Organ & CR-78",
+            ProceduralStyle::AcidElectro => "Acid & Electro",
+            ProceduralStyle::LofiChamber => "Lo-Fi Chamber",
+            ProceduralStyle::UnhingedChaos => "Unhinged Chaos",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProceduralConfig {
+    pub chaos: f32,
+    pub auto_pick_instruments: bool,
+    pub swap_every_bars: u8,
+    pub remix_existing: bool,
+    pub style: ProceduralStyle,
+    pub track_locks: [bool; 6],
+    pub seed: u32,
+}
+
+impl Default for ProceduralConfig {
+    fn default() -> Self {
+        Self {
+            chaos: 0.55,
+            auto_pick_instruments: true,
+            swap_every_bars: 4,
+            remix_existing: true,
+            style: ProceduralStyle::AnythingGoes,
+            track_locks: [false; 6],
+            seed: 0xA1B0_75ED,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum SynthEngine {
     #[default]
     Analog,
@@ -128,15 +297,23 @@ pub enum SynthEngine {
     Wavetable,
     PhilharmoniaD50,
     SoundFont,
+    HammondOrgan,
+    CompuRhythm,
+    Arp2600,
+    ElectricGuitar,
 }
 
 impl SynthEngine {
-    pub const ALL: [SynthEngine; 5] = [
+    pub const ALL: [SynthEngine; 9] = [
         SynthEngine::Analog,
         SynthEngine::FmDx7,
         SynthEngine::Wavetable,
         SynthEngine::PhilharmoniaD50,
         SynthEngine::SoundFont,
+        SynthEngine::HammondOrgan,
+        SynthEngine::CompuRhythm,
+        SynthEngine::Arp2600,
+        SynthEngine::ElectricGuitar,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -146,6 +323,10 @@ impl SynthEngine {
             SynthEngine::Wavetable => "Wavetable",
             SynthEngine::PhilharmoniaD50 => "Philharmonia",
             SynthEngine::SoundFont => "SoundFont",
+            SynthEngine::HammondOrgan => "Hammond B-3",
+            SynthEngine::CompuRhythm => "CompuRhythm",
+            SynthEngine::Arp2600 => "ARP 2600",
+            SynthEngine::ElectricGuitar => "Electric Guitar",
         }
     }
 
@@ -204,7 +385,336 @@ impl SynthEngine {
                 "Philharmonia Percussion Kit",
             ],
             SynthEngine::SoundFont => &["SF2 Bank"],
+            SynthEngine::HammondOrgan => &[
+                "B-3 Jazz (888000000)",
+                "Gospel Full (888888888)",
+                "Green Onions (808800008)",
+                "Rock Overdrive (888800000)",
+                "Warm Ballad (848642246)",
+                "Funk Perc (880008008)",
+                "Flute Lounge (008800000)",
+                "Cathedral Pipe (868464468)",
+            ],
+            SynthEngine::CompuRhythm => &[
+                "CR-78 Full Kit (Keys)",
+                "CR-78 Tuned Metal & Bongo",
+                "CR-78 Auto-Pattern Synth",
+                "Hammond Auto-Vari Kit",
+                "Hammond Auto-Rhythm",
+                "CR-78 + B-3 Combo",
+            ],
+            SynthEngine::Arp2600 => &[
+                "2600 Classic Lead",
+                "Stevie Funk Bass",
+                "R2-D2 S&H Telemetry",
+                "Ring Mod Sci-Fi",
+                "Spring Brass",
+                "Duophonic Sync",
+                "Alien Drone (S&H)",
+                "ARP Sub Percussion",
+            ],
+            SynthEngine::ElectricGuitar => &[
+                "Marshall Crunch (Humbucker)",
+                "Singing Tube Lead (Les Paul)",
+                "Clean Telecaster Twang",
+                "Jazz Hollowbody (Neck)",
+                "Surf Spring Strat",
+                "Palm-Mute Metal Stack",
+            ],
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArpPatchCord {
+    pub src: u8,
+    pub dst: u8,
+    pub amount: f32,
+}
+
+impl Default for ArpPatchCord {
+    fn default() -> Self {
+        Self {
+            src: 3,
+            dst: 4,
+            amount: 0.65,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Arp2600Params {
+    // VCO 1
+    pub vco1_coarse: f32,
+    pub vco1_fine: f32,
+    pub vco1_wave: u8, // 0=Saw, 1=Square
+    pub vco1_level: f32,
+    pub vco1_fm_amt: f32,
+    // VCO 2
+    pub vco2_coarse: f32,
+    pub vco2_fine: f32,
+    pub vco2_pw: f32,
+    pub vco2_wave: u8, // 0=Saw, 1=Pulse, 2=Tri, 3=Sine
+    pub vco2_level: f32,
+    pub vco2_sync: bool,
+    pub vco2_fm_amt: f32,
+    // VCO 3
+    pub vco3_coarse: f32,
+    pub vco3_fine: f32,
+    pub vco3_wave: u8, // 0=Saw, 1=Pulse, 2=Tri
+    pub vco3_level: f32,
+    pub vco3_lfo_mode: bool,
+    pub vco3_kbd_track: bool,
+    // Ring Mod / Noise / S&H
+    pub ring_mod_level: f32,
+    pub noise_level: f32,
+    pub noise_color: f32, // 0=White, 0.5=Pink, 1=Red
+    pub sh_rate: f32,
+    pub sh_lag: f32,
+    pub sh_to_vco: f32,
+    pub sh_to_vcf: f32,
+    // VCF 4012/4072
+    pub vcf_cutoff: f32,
+    pub vcf_res: f32,
+    pub vcf_kbd_track: f32,
+    pub vcf_adsr_amt: f32,
+    pub vcf_ar_amt: f32,
+    pub vcf_audio_mod: f32,
+    pub vcf_filter_type: u8, // 0=4012, 1=4072
+    // Envelopes & VCA
+    pub adsr_a: f32,
+    pub adsr_d: f32,
+    pub adsr_s: f32,
+    pub adsr_r: f32,
+    pub ar_a: f32,
+    pub ar_r: f32,
+    pub vca_adsr_amt: f32,
+    pub vca_ar_amt: f32,
+    pub vca_initial_gain: f32,
+    pub vca_drive: f32,
+    // Output & Mode
+    pub spring_reverb: f32,
+    pub portamento: f32,
+    pub voice_mode: u8, // 0=Mono, 1=Duo/3620, 2=Poly4
+    pub pitch_bend: f32,
+    pub mod_wheel: f32,
+    pub patch_cords: Vec<ArpPatchCord>,
+}
+
+impl Arp2600Params {
+    pub const SRC_NAMES: [&'static str; 8] = [
+        "VCO3", "S&H", "NOISE", "ADSR", "AR", "RING", "VCO1", "VCO2",
+    ];
+    pub const DST_NAMES: [&'static str; 8] = [
+        "VCO1 FM", "VCO2 FM", "VCO2 PWM", "VCO3 FM", "VCF FRQ", "VCF RES", "VCA AMP", "S&H IN",
+    ];
+
+    pub fn from_bank(bank: u8) -> Self {
+        let mut p = Self {
+            vco1_coarse: 0.0,
+            vco1_fine: 0.0,
+            vco1_wave: 0,
+            vco1_level: 0.85,
+            vco1_fm_amt: 0.0,
+            vco2_coarse: 0.0,
+            vco2_fine: 0.09,
+            vco2_pw: 0.38,
+            vco2_wave: 1,
+            vco2_level: 0.72,
+            vco2_sync: false,
+            vco2_fm_amt: 0.0,
+            vco3_coarse: -12.0,
+            vco3_fine: -0.06,
+            vco3_wave: 0,
+            vco3_level: 0.55,
+            vco3_lfo_mode: false,
+            vco3_kbd_track: true,
+            ring_mod_level: 0.0,
+            noise_level: 0.04,
+            noise_color: 0.35,
+            sh_rate: 6.2,
+            sh_lag: 0.08,
+            sh_to_vco: 0.0,
+            sh_to_vcf: 0.0,
+            vcf_cutoff: 1650.0,
+            vcf_res: 0.42,
+            vcf_kbd_track: 0.55,
+            vcf_adsr_amt: 0.62,
+            vcf_ar_amt: 0.15,
+            vcf_audio_mod: 0.0,
+            vcf_filter_type: 0,
+            adsr_a: 0.006,
+            adsr_d: 0.34,
+            adsr_s: 0.58,
+            adsr_r: 0.24,
+            ar_a: 0.012,
+            ar_r: 0.28,
+            vca_adsr_amt: 0.85,
+            vca_ar_amt: 0.20,
+            vca_initial_gain: 0.0,
+            vca_drive: 0.18,
+            spring_reverb: 0.22,
+            portamento: 0.08,
+            voice_mode: 0,
+            pitch_bend: 0.0,
+            mod_wheel: 0.0,
+            patch_cords: vec![
+                ArpPatchCord { src: 3, dst: 4, amount: 0.55 },
+                ArpPatchCord { src: 0, dst: 2, amount: 0.32 },
+            ],
+        };
+        match bank % 8 {
+            0 => p, // 2600 Classic Lead
+            1 => {
+                // Stevie Funk Bass
+                p.vco1_coarse = -12.0;
+                p.vco2_coarse = -12.0;
+                p.vco2_wave = 0;
+                p.vco2_fine = 0.08;
+                p.vco3_coarse = -24.0;
+                p.vco3_wave = 1;
+                p.vco3_level = 0.48;
+                p.vcf_cutoff = 420.0;
+                p.vcf_res = 0.56;
+                p.vcf_adsr_amt = 0.88;
+                p.adsr_d = 0.22;
+                p.adsr_s = 0.14;
+                p.adsr_r = 0.14;
+                p.vca_drive = 0.34;
+                p.spring_reverb = 0.08;
+                p.patch_cords = vec![ArpPatchCord { src: 3, dst: 4, amount: 0.72 }];
+                p
+            }
+            2 => {
+                // R2-D2 S&H Telemetry
+                p.vco1_wave = 1;
+                p.vco2_wave = 3;
+                p.vco2_coarse = 7.0;
+                p.vco3_lfo_mode = true;
+                p.vco3_coarse = 4.0;
+                p.sh_rate = 11.5;
+                p.sh_lag = 0.02;
+                p.sh_to_vco = 0.52;
+                p.sh_to_vcf = 0.65;
+                p.vcf_cutoff = 1100.0;
+                p.vcf_res = 0.82;
+                p.ring_mod_level = 0.28;
+                p.spring_reverb = 0.35;
+                p.patch_cords = vec![
+                    ArpPatchCord { src: 1, dst: 0, amount: 0.62 },
+                    ArpPatchCord { src: 1, dst: 4, amount: 0.68 },
+                ];
+                p
+            }
+            3 => {
+                // Ring Mod Sci-Fi
+                p.vco1_level = 0.35;
+                p.vco2_level = 0.30;
+                p.vco2_coarse = 7.0;
+                p.vco2_fine = 0.31;
+                p.vco2_wave = 3;
+                p.vco3_lfo_mode = true;
+                p.vco3_wave = 2;
+                p.vco3_coarse = -4.0;
+                p.ring_mod_level = 0.92;
+                p.vcf_cutoff = 2400.0;
+                p.vcf_res = 0.70;
+                p.vcf_audio_mod = 0.24;
+                p.spring_reverb = 0.48;
+                p.patch_cords = vec![
+                    ArpPatchCord { src: 0, dst: 1, amount: 0.45 },
+                    ArpPatchCord { src: 5, dst: 4, amount: 0.42 },
+                ];
+                p
+            }
+            4 => {
+                // Spring Brass
+                p.voice_mode = 2;
+                p.vco1_wave = 0;
+                p.vco2_wave = 0;
+                p.vco2_fine = 0.11;
+                p.vco3_coarse = 0.0;
+                p.vco3_fine = -0.10;
+                p.vcf_filter_type = 1; // 4072 warm brass
+                p.vcf_cutoff = 720.0;
+                p.vcf_res = 0.28;
+                p.vcf_adsr_amt = 0.72;
+                p.adsr_a = 0.045;
+                p.adsr_d = 0.45;
+                p.adsr_s = 0.68;
+                p.adsr_r = 0.35;
+                p.spring_reverb = 0.42;
+                p.patch_cords = vec![ArpPatchCord { src: 4, dst: 4, amount: 0.38 }];
+                p
+            }
+            5 => {
+                // Duophonic Sync (ARP 3620)
+                p.voice_mode = 1;
+                p.vco2_sync = true;
+                p.vco2_coarse = 7.0;
+                p.vco2_wave = 0;
+                p.vco2_fm_amt = 0.35;
+                p.vco3_lfo_mode = true;
+                p.vco3_coarse = -6.0;
+                p.vcf_cutoff = 2100.0;
+                p.vcf_res = 0.48;
+                p.spring_reverb = 0.26;
+                p.patch_cords = vec![
+                    ArpPatchCord { src: 3, dst: 1, amount: 0.55 },
+                    ArpPatchCord { src: 0, dst: 2, amount: 0.45 },
+                ];
+                p
+            }
+            6 => {
+                // Alien Drone (S&H + Initial Gain)
+                p.vco3_lfo_mode = true;
+                p.vco3_coarse = -8.0;
+                p.ring_mod_level = 0.55;
+                p.noise_level = 0.22;
+                p.noise_color = 0.75;
+                p.sh_rate = 4.2;
+                p.sh_lag = 0.35;
+                p.sh_to_vcf = 0.58;
+                p.vcf_cutoff = 920.0;
+                p.vcf_res = 0.86;
+                p.vca_initial_gain = 0.24;
+                p.spring_reverb = 0.62;
+                p.patch_cords = vec![
+                    ArpPatchCord { src: 1, dst: 4, amount: 0.62 },
+                    ArpPatchCord { src: 2, dst: 5, amount: 0.28 },
+                ];
+                p
+            }
+            _ => {
+                // ARP Sub Percussion
+                p.vco1_coarse = -12.0;
+                p.vco2_coarse = 12.0;
+                p.vco2_wave = 2;
+                p.vco3_level = 0.0;
+                p.ring_mod_level = 0.35;
+                p.noise_level = 0.18;
+                p.noise_color = 0.15;
+                p.vcf_cutoff = 360.0;
+                p.vcf_res = 0.72;
+                p.vcf_ar_amt = 0.85;
+                p.ar_a = 0.002;
+                p.ar_r = 0.16;
+                p.adsr_d = 0.18;
+                p.adsr_s = 0.0;
+                p.adsr_r = 0.12;
+                p.spring_reverb = 0.28;
+                p.patch_cords = vec![ArpPatchCord { src: 4, dst: 0, amount: 0.48 }];
+                p
+            }
+        }
+    }
+}
+
+impl Default for Arp2600Params {
+    fn default() -> Self {
+        Self::from_bank(0)
     }
 }
 
@@ -250,10 +760,547 @@ pub struct MoogParams {
     pub phaser_mix: f32,
     #[serde(default)]
     pub amp_cab: f32,
+    #[serde(default)]
+    pub leslie_mix: f32,
+    #[serde(default)]
+    pub leslie_speed: LeslieSpeed,
+    #[serde(default)]
+    pub organ: OrganParams,
+    // Minimoog Model D extended panel controls
+    #[serde(default)]
+    pub osc1_octave: i8,
+    #[serde(default = "default_true")]
+    pub osc1_on: bool,
+    #[serde(default = "default_true")]
+    pub osc2_on: bool,
+    #[serde(default = "default_true")]
+    pub osc3_on: bool,
+    #[serde(default = "default_true")]
+    pub noise_on: bool,
+    #[serde(default)]
+    pub noise_pink: bool,
+    #[serde(default)]
+    pub osc3_lfo_mode: bool,
+    #[serde(default = "default_true")]
+    pub osc3_kbd_ctrl: bool,
+    #[serde(default)]
+    pub mod_mix: f32,
+    #[serde(default)]
+    pub mod_wheel: f32,
+    #[serde(default)]
+    pub mod_to_osc: bool,
+    #[serde(default)]
+    pub mod_to_filter: bool,
+    #[serde(default)]
+    pub pitch_bend: f32,
+    #[serde(default)]
+    pub kbd_ctrl_1: bool,
+    #[serde(default = "default_true")]
+    pub kbd_ctrl_2: bool,
+    #[serde(default = "default_true")]
+    pub decay_switch: bool,
+    #[serde(default = "default_true")]
+    pub glide_on: bool,
+    #[serde(default)]
+    pub feedback_overload: f32,
+    #[serde(default)]
+    pub arp2600: Arp2600Params,
+    #[serde(default)]
+    pub cr78: Cr78PanelState,
+}
+
+fn default_vib_mode() -> u8 {
+    5
+}
+fn default_expression() -> f32 {
+    0.86
+}
+fn default_organ_reverb() -> f32 {
+    0.18
+}
+fn default_organ_leakage() -> f32 {
+    0.28
+}
+fn default_horn_balance() -> f32 {
+    0.52
+}
+fn default_b_drawbars() -> [f32; 9] {
+    [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrganParams {
+    pub drawbars: [f32; 9],
+    pub perc_level: f32,
+    #[serde(default = "default_true")]
+    pub perc_on: bool,
+    #[serde(default)]
+    pub perc_soft: bool,
+    pub perc_third: bool,
+    pub perc_fast: bool,
+    pub key_click: f32,
+    pub vibrato_chorus: f32,
+    #[serde(default = "default_true")]
+    pub vib_on: bool,
+    #[serde(default = "default_vib_mode")]
+    pub vib_mode: u8, // 0=V1, 1=C1, 2=V2, 3=C2, 4=V3, 5=C3
+    #[serde(default = "default_expression")]
+    pub expression: f32,
+    #[serde(default = "default_organ_reverb")]
+    pub spring_reverb: f32,
+    #[serde(default = "default_organ_leakage")]
+    pub leakage: f32,
+    #[serde(default = "default_true")]
+    pub perc_steal_1ft: bool,
+    #[serde(default = "default_b_drawbars")]
+    pub b_drawbars: [f32; 9],
+    #[serde(default)]
+    pub using_b_drawbars: bool,
+    #[serde(default = "default_horn_balance")]
+    pub horn_balance: f32,
+}
+
+impl OrganParams {
+    pub const VIB_MODES: [&'static str; 6] = ["V1", "C1", "V2", "C2", "V3", "C3"];
+
+    pub const fn from_bank(bank: u8) -> Self {
+        let b_alt = [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        match bank % 8 {
+            // 0: B-3 Jazz (888000000 + 3rd harmonic perc)
+            0 => Self {
+                drawbars: [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                perc_level: 0.28,
+                perc_on: true,
+                perc_soft: false,
+                perc_third: true,
+                perc_fast: true,
+                key_click: 0.22,
+                vibrato_chorus: 0.42,
+                vib_on: true,
+                vib_mode: 5,
+                expression: 0.86,
+                spring_reverb: 0.16,
+                leakage: 0.28,
+                perc_steal_1ft: true,
+                b_drawbars: b_alt,
+                using_b_drawbars: false,
+                horn_balance: 0.54,
+            },
+            // 1: Gospel Full (888888888)
+            1 => Self {
+                drawbars: [1.0, 0.92, 1.0, 0.95, 0.85, 0.88, 0.78, 0.80, 0.85],
+                perc_level: 0.22,
+                perc_on: true,
+                perc_soft: true,
+                perc_third: false,
+                perc_fast: true,
+                key_click: 0.26,
+                vibrato_chorus: 0.52,
+                vib_on: true,
+                vib_mode: 5,
+                expression: 0.92,
+                spring_reverb: 0.24,
+                leakage: 0.34,
+                perc_steal_1ft: true,
+                b_drawbars: b_alt,
+                using_b_drawbars: false,
+                horn_balance: 0.56,
+            },
+            // 2: Green Onions (808800008)
+            2 => Self {
+                drawbars: [1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.88],
+                perc_level: 0.30,
+                perc_on: true,
+                perc_soft: false,
+                perc_third: true,
+                perc_fast: true,
+                key_click: 0.24,
+                vibrato_chorus: 0.30,
+                vib_on: true,
+                vib_mode: 3,
+                expression: 0.88,
+                spring_reverb: 0.14,
+                leakage: 0.26,
+                perc_steal_1ft: true,
+                b_drawbars: b_alt,
+                using_b_drawbars: false,
+                horn_balance: 0.52,
+            },
+            // 3: Rock Overdrive (888800000)
+            3 => Self {
+                drawbars: [1.0, 1.0, 1.0, 1.0, 0.25, 0.18, 0.0, 0.0, 0.12],
+                perc_level: 0.18,
+                perc_on: true,
+                perc_soft: false,
+                perc_third: false,
+                perc_fast: true,
+                key_click: 0.28,
+                vibrato_chorus: 0.35,
+                vib_on: true,
+                vib_mode: 3,
+                expression: 0.96,
+                spring_reverb: 0.18,
+                leakage: 0.36,
+                perc_steal_1ft: true,
+                b_drawbars: b_alt,
+                using_b_drawbars: false,
+                horn_balance: 0.58,
+            },
+            // 4: Warm Ballad (848642246)
+            4 => Self {
+                drawbars: [1.0, 0.50, 1.0, 0.75, 0.50, 0.25, 0.25, 0.50, 0.62],
+                perc_level: 0.12,
+                perc_on: false,
+                perc_soft: true,
+                perc_third: false,
+                perc_fast: false,
+                key_click: 0.14,
+                vibrato_chorus: 0.58,
+                vib_on: true,
+                vib_mode: 5,
+                expression: 0.78,
+                spring_reverb: 0.28,
+                leakage: 0.22,
+                perc_steal_1ft: true,
+                b_drawbars: b_alt,
+                using_b_drawbars: false,
+                horn_balance: 0.48,
+            },
+            // 5: Funk Perc (880008008)
+            5 => Self {
+                drawbars: [1.0, 0.92, 0.25, 0.0, 0.0, 0.92, 0.0, 0.0, 0.88],
+                perc_level: 0.42,
+                perc_on: true,
+                perc_soft: false,
+                perc_third: true,
+                perc_fast: true,
+                key_click: 0.28,
+                vibrato_chorus: 0.32,
+                vib_on: true,
+                vib_mode: 1,
+                expression: 0.90,
+                spring_reverb: 0.12,
+                leakage: 0.30,
+                perc_steal_1ft: true,
+                b_drawbars: b_alt,
+                using_b_drawbars: false,
+                horn_balance: 0.55,
+            },
+            // 6: Flute Lounge (008800000)
+            6 => Self {
+                drawbars: [0.0, 0.0, 1.0, 0.90, 0.0, 0.12, 0.0, 0.0, 0.0],
+                perc_level: 0.20,
+                perc_on: true,
+                perc_soft: true,
+                perc_third: false,
+                perc_fast: false,
+                key_click: 0.12,
+                vibrato_chorus: 0.44,
+                vib_on: true,
+                vib_mode: 4,
+                expression: 0.80,
+                spring_reverb: 0.26,
+                leakage: 0.18,
+                perc_steal_1ft: true,
+                b_drawbars: b_alt,
+                using_b_drawbars: false,
+                horn_balance: 0.46,
+            },
+            // 7: Cathedral Pipe (868464468)
+            _ => Self {
+                drawbars: [1.0, 0.75, 1.0, 0.50, 0.75, 0.50, 0.50, 0.75, 0.95],
+                perc_level: 0.08,
+                perc_on: false,
+                perc_soft: true,
+                perc_third: true,
+                perc_fast: false,
+                key_click: 0.10,
+                vibrato_chorus: 0.40,
+                vib_on: true,
+                vib_mode: 5,
+                expression: 0.86,
+                spring_reverb: 0.42,
+                leakage: 0.24,
+                perc_steal_1ft: true,
+                b_drawbars: b_alt,
+                using_b_drawbars: false,
+                horn_balance: 0.50,
+            },
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        for d in &mut self.drawbars {
+            *d = d.clamp(0.0, 1.0);
+        }
+        for d in &mut self.b_drawbars {
+            *d = d.clamp(0.0, 1.0);
+        }
+        self.perc_level = self.perc_level.clamp(0.0, 1.0);
+        self.key_click = self.key_click.clamp(0.0, 1.0);
+        self.vibrato_chorus = self.vibrato_chorus.clamp(0.0, 1.0);
+        self.vib_mode = self.vib_mode.min(5);
+        self.expression = self.expression.clamp(0.05, 1.0);
+        self.spring_reverb = self.spring_reverb.clamp(0.0, 1.0);
+        self.leakage = self.leakage.clamp(0.0, 1.0);
+        self.horn_balance = self.horn_balance.clamp(0.0, 1.0);
+    }
+}
+
+impl Default for OrganParams {
+    fn default() -> Self {
+        Self::from_bank(0)
+    }
 }
 
 fn default_engine_morph() -> f32 {
     0.45
+}
+
+impl MoogParams {
+    pub const MINIMOOG_PRESETS: [&'static str; 8] = [
+        "Model D Sub Bass",
+        "Bernie Funk Bass",
+        "Lucky Man Lead",
+        "Overload Growl",
+        "Taurus Pedal",
+        "Pink Noise Sweep",
+        "Poly Brass",
+        "Osc3 Audio FM",
+    ];
+
+    pub fn apply_minimoog_preset(&mut self, idx: usize) {
+        self.engine = SynthEngine::Analog;
+        self.osc1_on = true;
+        self.osc2_on = true;
+        self.osc3_on = true;
+        self.noise_on = false;
+        self.noise_pink = false;
+        self.osc3_lfo_mode = false;
+        self.osc3_kbd_ctrl = true;
+        self.mod_to_osc = false;
+        self.mod_to_filter = false;
+        self.mod_mix = 0.0;
+        self.mod_wheel = 0.0;
+        self.pitch_bend = 0.0;
+        self.kbd_ctrl_1 = false;
+        self.kbd_ctrl_2 = true;
+        self.decay_switch = true;
+        self.glide_on = true;
+        self.feedback_overload = 0.0;
+        self.leslie_mix = 0.0;
+        self.phaser_mix = 0.0;
+        self.amp_cab = 0.0;
+
+        match idx % 8 {
+            0 => {
+                // Model D Sub Bass
+                self.poly_mode = false;
+                self.osc1_octave = -1;
+                self.osc1_wave = MoogWave::Saw;
+                self.osc1_level = 0.92;
+                self.osc2_octave = -1;
+                self.osc2_wave = MoogWave::Saw;
+                self.osc2_detune = 7.0;
+                self.osc2_level = 0.78;
+                self.osc3_octave = -2;
+                self.osc3_wave = MoogWave::Square;
+                self.osc3_detune = -5.0;
+                self.osc3_level = 0.62;
+                self.cutoff = 480.0;
+                self.resonance = 0.34;
+                self.env_amount = 0.68;
+                self.key_track = 0.67;
+                self.drive = 0.24;
+                self.feedback_overload = 0.22;
+                self.glide = 0.05;
+                self.filt_attack = 0.004;
+                self.filt_decay = 0.28;
+                self.filt_sustain = 0.16;
+                self.amp_attack = 0.004;
+                self.amp_decay = 0.32;
+                self.amp_sustain = 0.65;
+                self.amp_release = 0.14;
+                self.filt_release = 0.14;
+            }
+            1 => {
+                // Bernie Funk Bass
+                self.poly_mode = false;
+                self.osc1_octave = -1;
+                self.osc1_wave = MoogWave::Saw;
+                self.osc1_level = 0.90;
+                self.osc2_octave = 0;
+                self.osc2_wave = MoogWave::Square;
+                self.osc2_detune = 9.0;
+                self.osc2_level = 0.70;
+                self.osc3_octave = -2;
+                self.osc3_wave = MoogWave::Triangle;
+                self.osc3_detune = 0.0;
+                self.osc3_level = 0.65;
+                self.cutoff = 360.0;
+                self.resonance = 0.62;
+                self.env_amount = 0.85;
+                self.key_track = 0.67;
+                self.drive = 0.38;
+                self.feedback_overload = 0.35;
+                self.glide = 0.04;
+                self.filt_attack = 0.003;
+                self.filt_decay = 0.20;
+                self.filt_sustain = 0.12;
+                self.amp_attack = 0.003;
+                self.amp_decay = 0.25;
+                self.amp_sustain = 0.55;
+                self.amp_release = 0.12;
+                self.filt_release = 0.12;
+            }
+            2 => {
+                // Lucky Man Lead
+                self.poly_mode = false;
+                self.osc1_octave = 0;
+                self.osc1_wave = MoogWave::Saw;
+                self.osc1_level = 0.85;
+                self.osc2_octave = 0;
+                self.osc2_wave = MoogWave::Saw;
+                self.osc2_detune = 12.0;
+                self.osc2_level = 0.80;
+                self.osc3_octave = -1;
+                self.osc3_wave = MoogWave::Saw;
+                self.osc3_detune = -10.0;
+                self.osc3_level = 0.72;
+                self.cutoff = 2400.0;
+                self.resonance = 0.24;
+                self.env_amount = 0.42;
+                self.key_track = 0.67;
+                self.drive = 0.18;
+                self.glide = 0.18;
+                self.filt_attack = 0.015;
+                self.filt_decay = 0.45;
+                self.filt_sustain = 0.58;
+                self.amp_attack = 0.010;
+                self.amp_decay = 0.35;
+                self.amp_sustain = 0.85;
+                self.amp_release = 0.22;
+                self.filt_release = 0.22;
+            }
+            3 => {
+                // Overload Growl
+                self.poly_mode = false;
+                self.osc1_octave = -1;
+                self.osc1_wave = MoogWave::Saw;
+                self.osc1_level = 0.95;
+                self.osc2_octave = -1;
+                self.osc2_wave = MoogWave::WidePulse;
+                self.osc2_detune = 14.0;
+                self.osc2_level = 0.85;
+                self.osc3_octave = -1;
+                self.osc3_wave = MoogWave::Square;
+                self.osc3_detune = -14.0;
+                self.osc3_level = 0.78;
+                self.cutoff = 920.0;
+                self.resonance = 0.55;
+                self.env_amount = 0.55;
+                self.key_track = 0.33;
+                self.kbd_ctrl_1 = true;
+                self.kbd_ctrl_2 = false;
+                self.drive = 0.72;
+                self.feedback_overload = 0.75;
+                self.glide = 0.08;
+            }
+            4 => {
+                // Taurus Pedal
+                self.poly_mode = false;
+                self.osc1_octave = -2;
+                self.osc1_wave = MoogWave::Saw;
+                self.osc1_level = 0.95;
+                self.osc2_octave = -1;
+                self.osc2_wave = MoogWave::Saw;
+                self.osc2_detune = 5.0;
+                self.osc2_level = 0.76;
+                self.osc3_on = false;
+                self.osc3_level = 0.0;
+                self.cutoff = 420.0;
+                self.resonance = 0.20;
+                self.env_amount = 0.48;
+                self.key_track = 0.33;
+                self.kbd_ctrl_1 = true;
+                self.kbd_ctrl_2 = false;
+                self.drive = 0.32;
+                self.feedback_overload = 0.25;
+                self.amp_release = 0.65;
+                self.filt_release = 0.55;
+            }
+            5 => {
+                // Pink Noise Sweep
+                self.poly_mode = true;
+                self.osc1_level = 0.65;
+                self.osc2_level = 0.55;
+                self.osc3_lfo_mode = true;
+                self.osc3_on = false;
+                self.osc3_octave = -1;
+                self.osc3_wave = MoogWave::Triangle;
+                self.noise_on = true;
+                self.noise_pink = true;
+                self.noise_level = 0.32;
+                self.mod_mix = 0.25;
+                self.mod_wheel = 0.38;
+                self.mod_to_filter = true;
+                self.cutoff = 1150.0;
+                self.resonance = 0.66;
+                self.env_amount = 0.62;
+                self.phaser_mix = 0.34;
+            }
+            6 => {
+                // Poly Brass
+                self.poly_mode = true;
+                self.osc1_octave = 0;
+                self.osc1_wave = MoogWave::Saw;
+                self.osc1_level = 0.85;
+                self.osc2_octave = 0;
+                self.osc2_wave = MoogWave::Saw;
+                self.osc2_detune = 11.0;
+                self.osc2_level = 0.80;
+                self.osc3_octave = 0;
+                self.osc3_wave = MoogWave::TriSaw;
+                self.osc3_detune = -10.0;
+                self.osc3_level = 0.65;
+                self.cutoff = 850.0;
+                self.resonance = 0.26;
+                self.env_amount = 0.66;
+                self.key_track = 0.67;
+                self.filt_attack = 0.045;
+                self.filt_decay = 0.48;
+                self.filt_sustain = 0.62;
+                self.amp_attack = 0.035;
+                self.amp_decay = 0.38;
+                self.amp_sustain = 0.78;
+                self.amp_release = 0.32;
+                self.filt_release = 0.32;
+            }
+            _ => {
+                // Osc3 Audio FM
+                self.poly_mode = false;
+                self.osc1_octave = 0;
+                self.osc1_wave = MoogWave::Triangle;
+                self.osc1_level = 0.88;
+                self.osc2_octave = 0;
+                self.osc2_wave = MoogWave::Saw;
+                self.osc2_detune = 6.0;
+                self.osc2_level = 0.55;
+                self.osc3_on = false;
+                self.osc3_lfo_mode = false;
+                self.osc3_kbd_ctrl = true;
+                self.osc3_octave = 1;
+                self.osc3_wave = MoogWave::Triangle;
+                self.mod_to_osc = true;
+                self.mod_to_filter = true;
+                self.mod_wheel = 0.35;
+                self.cutoff = 1950.0;
+                self.resonance = 0.45;
+                self.feedback_overload = 0.18;
+            }
+        }
+    }
 }
 
 impl Default for MoogParams {
@@ -293,6 +1340,29 @@ impl Default for MoogParams {
             engine_morph: default_engine_morph(),
             phaser_mix: 0.0,
             amp_cab: 0.0,
+            leslie_mix: 0.0,
+            leslie_speed: LeslieSpeed::Slow,
+            organ: OrganParams::default(),
+            osc1_octave: 0,
+            osc1_on: true,
+            osc2_on: true,
+            osc3_on: true,
+            noise_on: true,
+            noise_pink: false,
+            osc3_lfo_mode: false,
+            osc3_kbd_ctrl: true,
+            mod_mix: 0.0,
+            mod_wheel: 0.0,
+            mod_to_osc: false,
+            mod_to_filter: false,
+            pitch_bend: 0.0,
+            kbd_ctrl_1: false,
+            kbd_ctrl_2: true,
+            decay_switch: true,
+            glide_on: true,
+            feedback_overload: 0.0,
+            arp2600: Arp2600Params::default(),
+            cr78: Cr78PanelState::default(),
         }
     }
 }
@@ -458,6 +1528,12 @@ pub struct MonologueParams {
     pub phaser_mix: f32,
     #[serde(default)]
     pub amp_cab: f32,
+    #[serde(default)]
+    pub leslie_mix: f32,
+    #[serde(default)]
+    pub leslie_speed: LeslieSpeed,
+    #[serde(default)]
+    pub organ: OrganParams,
 }
 
 impl Default for MonologueParams {
@@ -491,6 +1567,9 @@ impl Default for MonologueParams {
             engine_morph: default_engine_morph(),
             phaser_mix: 0.0,
             amp_cab: 0.0,
+            leslie_mix: 0.0,
+            leslie_speed: LeslieSpeed::Slow,
+            organ: OrganParams::default(),
         }
     }
 }
@@ -546,14 +1625,18 @@ pub enum DrumModel {
     Tr909,
     Acoustic,
     Linn80s,
+    Cr78,
+    HammondDrums,
 }
 
 impl DrumModel {
-    pub const ALL: [DrumModel; 4] = [
+    pub const ALL: [DrumModel; 6] = [
         DrumModel::Tr808,
         DrumModel::Tr909,
         DrumModel::Acoustic,
         DrumModel::Linn80s,
+        DrumModel::Cr78,
+        DrumModel::HammondDrums,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -562,6 +1645,8 @@ impl DrumModel {
             DrumModel::Tr909 => "909",
             DrumModel::Acoustic => "Acoustic",
             DrumModel::Linn80s => "Linn",
+            DrumModel::Cr78 => "CR-78",
+            DrumModel::HammondDrums => "Hammond",
         }
     }
 
@@ -571,6 +1656,8 @@ impl DrumModel {
             DrumModel::Tr909 => "909",
             DrumModel::Acoustic => "Acou",
             DrumModel::Linn80s => "Linn",
+            DrumModel::Cr78 => "CR78",
+            DrumModel::HammondDrums => "Hamm",
         }
     }
 }
@@ -603,11 +1690,53 @@ impl Default for DrumVoiceParams {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cr78PanelState {
+    pub latched_mask: u16,  // 12-bit bitmask of latched CR-78 rhythm keys (e.g. Disco + Waltz)
+    pub bank_b: bool,       // Authentic CR-78 A/B rhythm variation bank
+    pub balance: f32,       // -1.0 (Bass/Bongo) .. 0.0 .. +1.0 (Snare/Metal/Cym)
+    pub metallic_beat: f32, // 0.0..=1.0 iconic shimmering CR-78 metallic beat
+    pub fill_rate: u8,      // 0=Off, 1=Every 2 Bars, 2=Every 4 Bars
+    #[serde(default)]
+    pub fade_in: bool,
+    #[serde(default)]
+    pub fade_out: bool,
+    #[serde(default)]
+    pub metal_beats_mode: u8, // 0=8th, 1=16th, 2=Synco
+    #[serde(default)]
+    pub selected_edit_voice: usize, // 0..7 voice lane edited by 16-step strip
+    #[serde(default)]
+    pub voice_mutes: [bool; 8], // used by ExtraTrack COMPUBEAT-78 voice cancel switches
+    #[serde(default = "default_true")]
+    pub pattern_playing: bool,
+}
+
+impl Default for Cr78PanelState {
+    fn default() -> Self {
+        Self {
+            latched_mask: 1 << 2, // Bossa Nova
+            bank_b: false,
+            balance: 0.0,
+            metallic_beat: 0.0,
+            fill_rate: 2,
+            fade_in: false,
+            fade_out: false,
+            metal_beats_mode: 0,
+            selected_edit_voice: 0,
+            voice_mutes: [false; 8],
+            pattern_playing: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DrumKitParams {
     pub voices: [DrumVoiceParams; 8],
     pub accent_level: f32,
+    #[serde(default)]
+    pub cr78: Cr78PanelState,
 }
 
 impl Default for DrumKitParams {
@@ -697,6 +1826,7 @@ impl Default for DrumKitParams {
         Self {
             voices,
             accent_level: 0.4,
+            cr78: Cr78PanelState::default(),
         }
     }
 }
@@ -1367,6 +2497,51 @@ impl DelayDivision {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum StutterDivision {
+    Quarter,
+    #[default]
+    Eighth,
+    EighthTriplet,
+    Sixteenth,
+    ThirtySecond,
+    SixtyFourth,
+}
+
+impl StutterDivision {
+    pub const ALL: [StutterDivision; 6] = [
+        StutterDivision::Quarter,
+        StutterDivision::Eighth,
+        StutterDivision::EighthTriplet,
+        StutterDivision::Sixteenth,
+        StutterDivision::ThirtySecond,
+        StutterDivision::SixtyFourth,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            StutterDivision::Quarter => "1/4",
+            StutterDivision::Eighth => "1/8",
+            StutterDivision::EighthTriplet => "1/8T",
+            StutterDivision::Sixteenth => "1/16",
+            StutterDivision::ThirtySecond => "1/32",
+            StutterDivision::SixtyFourth => "1/64",
+        }
+    }
+
+    /// Length of one stutter slice in quarter-note beats.
+    pub const fn beat_multiplier(self) -> f32 {
+        match self {
+            StutterDivision::Quarter => 1.0,
+            StutterDivision::Eighth => 0.5,
+            StutterDivision::EighthTriplet => 1.0 / 3.0,
+            StutterDivision::Sixteenth => 0.25,
+            StutterDivision::ThirtySecond => 0.125,
+            StutterDivision::SixtyFourth => 0.0625,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FxParams {
@@ -1402,6 +2577,8 @@ pub struct FxParams {
     pub global_filter_env_trigger: FilterEnvTrigger,
     pub chop: f32,
     pub repeat: f32,
+    #[serde(default)]
+    pub stutter_div: StutterDivision,
     pub glitch: f32,
     pub circuit_bend: f32,
 }
@@ -1433,6 +2610,7 @@ impl Default for FxParams {
             global_filter_env_trigger: FilterEnvTrigger::Beat,
             chop: 0.0,
             repeat: 0.0,
+            stutter_div: StutterDivision::Eighth,
             glitch: 0.0,
             circuit_bend: 0.0,
         }
@@ -1457,12 +2635,14 @@ pub enum MidiCcTarget {
     TrackCutoff,
     TrackResonance,
     TrackDrive,
+    TrackLeslieMix,
+    TrackLeslieSpeed,
     IsoBass,
     IsoTreble,
 }
 
 impl MidiCcTarget {
-    pub const ALL: [MidiCcTarget; 13] = [
+    pub const ALL: [MidiCcTarget; 15] = [
         MidiCcTarget::MasterFilter,
         MidiCcTarget::MasterResonance,
         MidiCcTarget::ReverbSpace,
@@ -1474,6 +2654,8 @@ impl MidiCcTarget {
         MidiCcTarget::TrackCutoff,
         MidiCcTarget::TrackResonance,
         MidiCcTarget::TrackDrive,
+        MidiCcTarget::TrackLeslieMix,
+        MidiCcTarget::TrackLeslieSpeed,
         MidiCcTarget::IsoBass,
         MidiCcTarget::IsoTreble,
     ];
@@ -1491,6 +2673,8 @@ impl MidiCcTarget {
             MidiCcTarget::TrackCutoff => "Selected Track Cutoff",
             MidiCcTarget::TrackResonance => "Selected Track Reso",
             MidiCcTarget::TrackDrive => "Selected Track Drive",
+            MidiCcTarget::TrackLeslieMix => "Selected Track Leslie",
+            MidiCcTarget::TrackLeslieSpeed => "Selected Track Rotor",
             MidiCcTarget::IsoBass => "Volca Iso Bass",
             MidiCcTarget::IsoTreble => "Volca Iso Treble",
         }
@@ -1793,6 +2977,10 @@ pub struct Project {
     pub party_mode: bool,
     pub party_seed: u32,
     #[serde(default)]
+    pub procedural_mode: bool,
+    #[serde(default)]
+    pub procedural: ProceduralConfig,
+    #[serde(default)]
     pub soundfont_path: Option<String>,
     #[serde(default)]
     pub soundfont_preset: usize,
@@ -1982,12 +3170,30 @@ impl Project {
         self.moog.engine_morph = self.moog.engine_morph.clamp(0.0, 1.0);
         self.moog.phaser_mix = self.moog.phaser_mix.clamp(0.0, 1.0);
         self.moog.amp_cab = self.moog.amp_cab.clamp(0.0, 1.0);
+        self.moog.leslie_mix = self.moog.leslie_mix.clamp(0.0, 1.0);
+        self.moog.organ.normalize();
         self.moog_pad.engine_morph = self.moog_pad.engine_morph.clamp(0.0, 1.0);
         self.moog_pad.phaser_mix = self.moog_pad.phaser_mix.clamp(0.0, 1.0);
         self.moog_pad.amp_cab = self.moog_pad.amp_cab.clamp(0.0, 1.0);
+        self.moog_pad.leslie_mix = self.moog_pad.leslie_mix.clamp(0.0, 1.0);
+        self.moog_pad.organ.normalize();
         self.monologue.engine_morph = self.monologue.engine_morph.clamp(0.0, 1.0);
         self.monologue.phaser_mix = self.monologue.phaser_mix.clamp(0.0, 1.0);
         self.monologue.amp_cab = self.monologue.amp_cab.clamp(0.0, 1.0);
+        self.monologue.leslie_mix = self.monologue.leslie_mix.clamp(0.0, 1.0);
+        self.monologue.organ.normalize();
+        for tr in &mut self.extra_tracks {
+            tr.synth.engine_morph = tr.synth.engine_morph.clamp(0.0, 1.0);
+            tr.synth.phaser_mix = tr.synth.phaser_mix.clamp(0.0, 1.0);
+            tr.synth.amp_cab = tr.synth.amp_cab.clamp(0.0, 1.0);
+            tr.synth.leslie_mix = tr.synth.leslie_mix.clamp(0.0, 1.0);
+            tr.synth.organ.normalize();
+        }
+        self.procedural.chaos = self.procedural.chaos.clamp(0.0, 1.0);
+        self.procedural.swap_every_bars = self.procedural.swap_every_bars.clamp(1, 16);
+        if self.procedural_mode {
+            self.party_mode = false;
+        }
         for v in &mut self.drums.voices {
             v.tune = v.tune.clamp(-12.0, 12.0);
         }
@@ -2186,6 +3392,8 @@ impl Project {
             }],
             party_mode: false,
             party_seed: 0xF00D_5EED,
+            procedural_mode: false,
+            procedural: ProceduralConfig::default(),
             soundfont_path: None,
             soundfont_preset: 0,
         };

@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
 use crate::model::{
-    midi_to_hz, EgTarget, LfoMode, LfoTarget, LfoWave, MonologueOscWave, MonologueParams,
-    MotionLocks, Osc2ModMode, SynthEngine,
+    midi_to_hz, Arp2600Params, EgTarget, LfoMode, LfoTarget, LfoWave, MonologueOscWave,
+    MonologueParams, MotionLocks, Osc2ModMode, SynthEngine,
 };
 
 use super::{
     one_pole_coeff, osc_analog_pulse, osc_analog_saw, osc_sub_warm, osc_tri, osc_tri_aa,
-    read_ring_hermite, soft_ceiling, soft_tanh, AdsrEnv, AmpCabSim, AnalogDrift, FmSynth,
+    read_ring_hermite, soft_ceiling, soft_tanh, AdsrEnv, AmpCabSim, AnalogDrift, Arp2600Synth,
+    CompuRhythmSynth, ElectricGuitarSynth, FmSynth, HammondOrganSynth, LeslieRotary,
     MultiSampleSynth, SoundFontBank, SoundFontSynth, StereoPhaser, Svf12Filter, WavetableSynth,
     Xorshift32,
 };
@@ -65,13 +66,25 @@ pub struct MonologueSynth {
     ens_phase: f32,
     ens_hp_l: f32,
     ens_hp_r: f32,
+    slew_leslie_mix: f32,
+    prev_out_l: f32,
+    prev_out_r: f32,
+    fade_out_l: f32,
+    fade_out_r: f32,
+    xfade_rem: usize,
+    xfade_total: usize,
     active_engine: SynthEngine,
     fm: FmSynth,
     wt: WavetableSynth,
     ms: MultiSampleSynth,
     sf2: SoundFontSynth,
+    organ: HammondOrganSynth,
+    compu: CompuRhythmSynth,
+    arp2600: Box<Arp2600Synth>,
+    guitar: Box<ElectricGuitarSynth>,
     phaser: StereoPhaser,
     amp_cab: AmpCabSim,
+    leslie: LeslieRotary,
 }
 
 impl MonologueSynth {
@@ -128,13 +141,25 @@ impl MonologueSynth {
             ens_phase: 0.23,
             ens_hp_l: 0.0,
             ens_hp_r: 0.0,
+            slew_leslie_mix: 0.0,
+            prev_out_l: 0.0,
+            prev_out_r: 0.0,
+            fade_out_l: 0.0,
+            fade_out_r: 0.0,
+            xfade_rem: 0,
+            xfade_total: ((sr * 0.025).round() as usize).max(64),
             active_engine: SynthEngine::Analog,
             fm: FmSynth::new(sr),
             wt: WavetableSynth::new(sr),
             ms: MultiSampleSynth::new(sr),
             sf2: SoundFontSynth::new(sr),
+            organ: HammondOrganSynth::new(sr),
+            compu: CompuRhythmSynth::new(sr),
+            arp2600: Box::new(Arp2600Synth::new(sr)),
+            guitar: Box::new(ElectricGuitarSynth::new(sr)),
             phaser: StereoPhaser::new(sr),
             amp_cab: AmpCabSim::new(sr),
+            leslie: LeslieRotary::new(sr),
         }
     }
 
@@ -159,8 +184,23 @@ impl MonologueSynth {
         self.wt.set_sample_rate(self.sample_rate);
         self.ms.set_sample_rate(self.sample_rate);
         self.sf2.set_sample_rate(self.sample_rate);
+        self.organ.set_sample_rate(self.sample_rate);
+        self.compu.set_sample_rate(self.sample_rate);
+        self.arp2600.set_sample_rate(self.sample_rate);
+        self.guitar.set_sample_rate(self.sample_rate);
         self.phaser.set_sample_rate(self.sample_rate);
         self.amp_cab.set_sample_rate(self.sample_rate);
+        self.xfade_total = ((self.sample_rate * 0.025).round() as usize).max(64);
+        self.leslie.set_sample_rate(self.sample_rate);
+    }
+
+    #[inline]
+    fn begin_engine_crossfade(&mut self, next_engine: SynthEngine) {
+        self.fade_out_l = self.prev_out_l;
+        self.fade_out_r = self.prev_out_r;
+        self.xfade_rem = self.xfade_total;
+        self.all_notes_off();
+        self.active_engine = next_engine;
     }
 
     pub fn set_soundfont_bank(&mut self, bank: Option<Arc<SoundFontBank>>) -> Option<Arc<SoundFontBank>> {
@@ -185,8 +225,7 @@ impl MonologueSynth {
         params: &MonologueParams,
     ) {
         if params.engine != self.active_engine {
-            self.all_notes_off();
-            self.active_engine = params.engine;
+            self.begin_engine_crossfade(params.engine);
         }
         match params.engine {
             SynthEngine::FmDx7 => {
@@ -203,6 +242,23 @@ impl MonologueSynth {
             }
             SynthEngine::SoundFont => {
                 self.sf2.note_on(note, velocity, true, params.engine_bank as usize);
+                return;
+            }
+            SynthEngine::HammondOrgan => {
+                self.organ.note_on(note, velocity, accent, true);
+                return;
+            }
+            SynthEngine::CompuRhythm => {
+                self.compu.note_on(note, velocity, accent, params.engine_bank);
+                return;
+            }
+            SynthEngine::Arp2600 => {
+                let ap = Arp2600Params::from_bank(params.engine_bank);
+                self.arp2600.note_on(note, velocity, accent, slide, &ap);
+                return;
+            }
+            SynthEngine::ElectricGuitar => {
+                self.guitar.note_on(note, velocity, accent, slide, false, params.engine_bank);
                 return;
             }
             SynthEngine::Analog => {}
@@ -254,6 +310,10 @@ impl MonologueSynth {
         self.wt.note_off(note);
         self.ms.note_off(note);
         self.sf2.note_off(note);
+        self.organ.note_off(note);
+        self.compu.note_off(note);
+        self.arp2600.note_off(note);
+        self.guitar.note_off(note);
     }
 
     pub fn all_notes_off(&mut self) {
@@ -264,6 +324,10 @@ impl MonologueSynth {
         self.wt.all_notes_off();
         self.ms.all_notes_off();
         self.sf2.all_notes_off();
+        self.organ.all_notes_off();
+        self.compu.all_notes_off();
+        self.arp2600.all_notes_off();
+        self.guitar.all_notes_off();
     }
 
     pub fn is_active(&self) -> bool {
@@ -272,6 +336,10 @@ impl MonologueSynth {
             || self.wt.active_voice_count() > 0
             || self.ms.active_voice_count() > 0
             || self.sf2.active_voice_count() > 0
+            || self.organ.active_voice_count() > 0
+            || self.compu.active_voice_count() > 0
+            || self.arp2600.active_voice_count() > 0
+            || self.guitar.active_voice_count() > 0
     }
 
     #[inline]
@@ -299,15 +367,14 @@ impl MonologueSynth {
         self.slew_shape += slew * (target_shape - self.slew_shape);
 
         if params.engine != self.active_engine {
-            self.all_notes_off();
-            self.active_engine = params.engine;
+            self.begin_engine_crossfade(params.engine);
         }
         let sustain_lvl = if params.amp_sustain { 0.65 } else { 0.0 };
         let dec_s = params.eg_decay.max(0.24);
         let rel_s = params.eg_decay.max(0.22);
         match params.engine {
             SynthEngine::FmDx7 => {
-                return self.fm.process_stereo(
+                let (l, r) = self.fm.process_stereo(
                     params.engine_bank,
                     params.engine_morph,
                     self.slew_cutoff,
@@ -323,9 +390,10 @@ impl MonologueSynth {
                     params.phaser_mix,
                     params.amp_cab,
                 );
+                return self.finalize_output(l, r, params);
             }
             SynthEngine::Wavetable => {
-                return self.wt.process_stereo(
+                let (l, r) = self.wt.process_stereo(
                     params.engine_bank,
                     params.engine_morph,
                     self.slew_cutoff,
@@ -345,9 +413,10 @@ impl MonologueSynth {
                     params.phaser_mix,
                     params.amp_cab,
                 );
+                return self.finalize_output(l, r, params);
             }
             SynthEngine::PhilharmoniaD50 => {
-                return self.ms.process_stereo(
+                let (l, r) = self.ms.process_stereo(
                     params.engine_bank,
                     params.engine_morph,
                     self.slew_cutoff,
@@ -361,21 +430,77 @@ impl MonologueSynth {
                     params.phaser_mix,
                     params.amp_cab,
                 );
+                return self.finalize_output(l, r, params);
             }
             SynthEngine::SoundFont => {
-                return self.sf2.process_stereo(
+                let (l, r) = self.sf2.process_stereo(
                     self.slew_cutoff,
                     self.slew_res,
                     self.slew_drive,
                     params.phaser_mix,
                     params.amp_cab,
                 );
+                return self.finalize_output(l, r, params);
+            }
+            SynthEngine::HammondOrgan => {
+                let (l, r) = self.organ.process_stereo(
+                    &params.organ,
+                    self.slew_cutoff,
+                    self.slew_drive,
+                    params.eg_attack.max(0.002),
+                    rel_s,
+                    params.phaser_mix,
+                    params.amp_cab,
+                );
+                return self.finalize_output(l, r, params);
+            }
+            SynthEngine::CompuRhythm => {
+                let (l, r) = self.compu.process_stereo(
+                    params.engine_bank,
+                    params.engine_morph,
+                    self.slew_cutoff,
+                    self.slew_res,
+                    self.slew_drive,
+                    params.phaser_mix,
+                    params.amp_cab,
+                );
+                return self.finalize_output(l, r, params);
+            }
+            SynthEngine::Arp2600 => {
+                let ap = Arp2600Params::from_bank(params.engine_bank);
+                let (l, r) = self.arp2600.process_stereo(
+                    &ap,
+                    Some(self.slew_cutoff),
+                    Some(self.slew_res),
+                    Some(self.slew_drive),
+                    params.phaser_mix,
+                    params.amp_cab,
+                );
+                return self.finalize_output(l, r, params);
+            }
+            SynthEngine::ElectricGuitar => {
+                let (mut l, mut r) = self.guitar.process_stereo(
+                    params.engine_bank,
+                    params.engine_morph,
+                    self.slew_cutoff,
+                    self.slew_res,
+                    self.slew_drive,
+                    params.eg_decay.max(0.25),
+                    if params.amp_sustain { 0.28 } else { params.eg_decay.clamp(0.05, 0.35) },
+                    false,
+                    params.phaser_mix,
+                    params.amp_cab,
+                );
+                if params.phaser_mix > 0.002 {
+                    (l, r) = self.phaser.process_stereo(l, r, params.phaser_mix);
+                }
+                return self.finalize_output(l, r, params);
             }
             SynthEngine::Analog => {}
         }
 
         if !self.active {
-            return (0.0, 0.0);
+            return self.finalize_output(0.0, 0.0, params);
         }
 
         // Monologue AD-type EG (or sustain when amp_sustain is enabled)
@@ -390,7 +515,7 @@ impl MonologueSynth {
 
         if !self.amp_env.is_active() {
             self.active = false;
-            return (0.0, 0.0);
+            return self.finalize_output(0.0, 0.0, params);
         }
 
         self.note_age_s += 1.0 / sr;
@@ -703,10 +828,36 @@ impl MonologueSynth {
         self.silk_lp_l += silk_a * (out_l - self.silk_lp_l);
         self.silk_lp_r += silk_a * (out_r - self.silk_lp_r);
 
-        (
+        self.finalize_output(
             soft_ceiling(self.silk_lp_l, 1.4, 0.4),
             soft_ceiling(self.silk_lp_r, 1.4, 0.4),
+            params,
         )
+    }
+
+    #[inline]
+    fn finalize_output(&mut self, l: f32, r: f32, params: &MonologueParams) -> (f32, f32) {
+        let slew = one_pole_coeff(35.0, self.sample_rate);
+        self.slew_leslie_mix += slew * (params.leslie_mix.clamp(0.0, 1.0) - self.slew_leslie_mix);
+        let (mut ol, mut or) = if self.slew_leslie_mix > 0.002 {
+            let (ll, lr) = self
+                .leslie
+                .process_stereo(l, r, self.slew_leslie_mix, params.leslie_speed);
+            (soft_ceiling(ll, 1.4, 0.4), soft_ceiling(lr, 1.4, 0.4))
+        } else {
+            (l, r)
+        };
+        if self.xfade_rem > 0 && self.xfade_total > 0 {
+            let t = self.xfade_rem as f32 / self.xfade_total as f32;
+            let new_g = 1.0 - t;
+            let old_g = t * (-3.5 * new_g).exp();
+            ol = ol * new_g + self.fade_out_l * old_g;
+            or = or * new_g + self.fade_out_r * old_g;
+            self.xfade_rem -= 1;
+        }
+        self.prev_out_l = ol;
+        self.prev_out_r = or;
+        (ol, or)
     }
 }
 

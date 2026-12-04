@@ -2,6 +2,7 @@ use crate::model::{voice_led_chord, ChordSlot, ChordType, ClockDiv, Project};
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy)]
@@ -16,6 +17,7 @@ pub enum MidiMsg {
 pub struct MidiManager {
     conn: Option<MidiInputConnection<()>>,
     queue: Arc<Mutex<VecDeque<MidiMsg>>>,
+    pub channel_filter: Arc<AtomicU8>,
     pub ports: Vec<String>,
     pub connected_name: Option<String>,
     pub status: String,
@@ -26,6 +28,7 @@ impl Default for MidiManager {
         let mut mgr = Self {
             conn: None,
             queue: Arc::new(Mutex::new(VecDeque::new())),
+            channel_filter: Arc::new(AtomicU8::new(0)),
             ports: Vec::new(),
             connected_name: None,
             status: "No MIDI".into(),
@@ -71,6 +74,7 @@ impl MidiManager {
             .port_name(port)
             .unwrap_or_else(|_| format!("MIDI Port {port_idx}"));
         let q = self.queue.clone();
+        let ch_ref = self.channel_filter.clone();
         let conn = midi_in
             .connect(
                 port,
@@ -78,6 +82,13 @@ impl MidiManager {
                 move |_stamp, msg, _| {
                     if msg.len() < 2 {
                         return;
+                    }
+                    let ch_filter = ch_ref.load(Ordering::Relaxed);
+                    if (0x80..=0xEF).contains(&msg[0]) {
+                        let ch = (msg[0] & 0x0F) + 1;
+                        if ch_filter != 0 && ch != ch_filter {
+                            return;
+                        }
                     }
                     let status = msg[0] & 0xF0;
                     let ev = match status {

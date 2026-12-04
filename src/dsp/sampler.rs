@@ -911,24 +911,6 @@ fn blend_philharmonia_into_patch(id: u8, sr: u32, out_l: &mut [f32], out_r: &mut
                 mix_stereo_layer(out_l, out_r, &bl, &br, 0.34, 0.44);
             }
         }
-        7 => {
-            // Electric Guitar + real Philharmonia Plucked Guitar C4 through warm tube overdrive
-            if let Some((gl, gr)) = load_philharmonia_trimmed_stereo(
-                "guitar/guitar_C4_very-long_forte_normal.mp3",
-                sr,
-                dur,
-            ) {
-                let mut cab_l = Svf12Filter::new(sr as f32);
-                let mut cab_r = Svf12Filter::new(sr as f32);
-                let n = out_l.len().min(gl.len());
-                for i in 0..n {
-                    let dl = cab_l.process_lp(soft_tanh(gl[i] * 2.1), 2_850.0, 0.20);
-                    let dr = cab_r.process_lp(soft_tanh(gr[i] * 2.1), 2_850.0, 0.20);
-                    out_l[i] = out_l[i] * 0.52 + dl * 0.68;
-                    out_r[i] = out_r[i] * 0.52 + dr * 0.68;
-                }
-            }
-        }
         8 => {
             // Cinematic Brass: 3-octave London Philharmonia Tuba C2 + Trombone C3 + French Horn C3!
             for s in out_l.iter_mut() {
@@ -1288,65 +1270,26 @@ fn build_builtin_sample_stereo_uncached(id: u8, sample_rate: u32) -> (Vec<f32>, 
             normalize_stereo_peak(&out_l, &out_r)
         }
         7 => {
-            // Double-Tracked Stereo Humbucker Electric Guitar (Karplus-Strong L/R + dual 4x12 cab!)
-            let len = (1.8 * sr) as usize;
-            let make_string = |freq: f32, seed_init: u32| -> Vec<f32> {
-                let delay_len = (sr / freq).round().max(16.0) as usize;
-                let pickup_tap = ((delay_len as f32) / 3.6).round().max(3.0) as usize;
-                let mut ring = vec![0.0_f32; delay_len];
-                let mut seed = seed_init;
-                let mut exc_lp = 0.0_f32;
-                for j in 0..delay_len {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 17;
-                    seed ^= seed << 5;
-                    let n = ((seed & 0xFFFF) as f32 / 32768.0) - 1.0;
-                    exc_lp += 0.22 * (n - exc_lp);
-                    let body = ((j as f32 / delay_len as f32) * TAU).sin() * 0.42;
-                    ring[j] = exc_lp * 0.78 + body;
+            // Dead-in-tune Physical-Modeled Stereo Humbucker Electric Guitar + 12AX7 Tube Stack & 4x12 Cab
+            let hold_len = (1.35 * sr) as usize;
+            let total_len = (2.0 * sr) as usize;
+            let mut gtr = super::ElectricGuitarSynth::new(sr);
+            gtr.note_on(60, 0.92, false, false, true, 0);
+            let mut out_l = Vec::with_capacity(total_len);
+            let mut out_r = Vec::with_capacity(total_len);
+            for i in 0..total_len {
+                if i == hold_len {
+                    gtr.note_off(60);
                 }
-                let orig = ring.clone();
-                for j in 0..delay_len {
-                    ring[j] = orig[j] - 0.34 * orig[(j + delay_len - pickup_tap) % delay_len];
-                }
-                let mut s_out = Vec::with_capacity(len);
-                let mut idx = 0usize;
-                let mut prev = 0.0_f32;
-                for _ in 0..len {
-                    let cur = ring[idx];
-                    let damped = 0.9968 * (0.54 * cur + 0.46 * prev);
-                    prev = cur;
-                    ring[idx] = damped;
-                    idx = (idx + 1) % delay_len;
-                    s_out.push(cur);
-                }
-                s_out
-            };
-
-            let str_a = make_string(base_hz, 0x51A7_E1EC);
-            let str_b = make_string(base_hz * 1.0022, 0x9E37_79B9);
-            let mut out_l = Vec::with_capacity(len);
-            let mut out_r = Vec::with_capacity(len);
-            let mut cab_l = Svf12Filter::new(sr);
-            let mut cab_r = Svf12Filter::new(sr);
-            let mut body_l = Svf12Filter::new(sr);
-            let mut body_r = Svf12Filter::new(sr);
-            for i in 0..len {
-                let t = i as f32 / sr;
-                let raw_l = str_a[i] * 0.72 + str_b[i] * 0.32;
-                let raw_r = str_a[i] * 0.32 + str_b[i] * 0.72;
-                let pre_l = soft_tanh(raw_l * 2.8);
-                let pre_r = soft_tanh(raw_r * 2.8);
-                let drv_l = soft_tanh(pre_l * 1.65 + 0.12 * pre_l * pre_l);
-                let drv_r = soft_tanh(pre_r * 1.65 + 0.12 * pre_r * pre_r);
-                let cab_out_l = cab_l.process_lp(drv_l, 2150.0, 0.22);
-                let cab_out_r = cab_r.process_lp(drv_r, 2150.0, 0.22);
-                let b_out_l = body_l.process_bp(drv_l, 240.0, 0.30) * 0.32;
-                let b_out_r = body_r.process_bp(drv_r, 240.0, 0.30) * 0.32;
-                let attack = (t / 0.004).min(1.0);
-                let tail = if t > 1.4 { (1.0 - (t - 1.4) / 0.4).max(0.0) } else { 1.0 };
-                out_l.push(soft_tanh((cab_out_l + b_out_l) * 1.15 * attack * tail).clamp(-1.0, 1.0));
-                out_r.push(soft_tanh((cab_out_r + b_out_r) * 1.15 * attack * tail).clamp(-1.0, 1.0));
+                let (l, r) = gtr.process_stereo(0, 0.25, 4500.0, 0.22, 0.52, 0.72, 0.22, true, 0.0, 0.72);
+                let attack = ((i as f32 / sr) / 0.003).min(1.0);
+                let tail = if i > total_len.saturating_sub((0.15 * sr) as usize) {
+                    (total_len - i) as f32 / (0.15 * sr).max(1.0)
+                } else {
+                    1.0
+                };
+                out_l.push((l * attack * tail).clamp(-1.0, 1.0));
+                out_r.push((r * attack * tail).clamp(-1.0, 1.0));
             }
             normalize_stereo_peak(&out_l, &out_r)
         }
