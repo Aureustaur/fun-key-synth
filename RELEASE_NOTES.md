@@ -1,6 +1,8 @@
-## What's New in v1.8.0
+## What's New in v1.8.1
 
-**The Live Jam Turntable FX, Interactive Hardware Rack & Procedural Play Release** — bringing tactile DJ turntable & beat-repeat performance controls, skeuomorphic studio hardware faceplates (`PATCH-2600`, `TONEWHEEL B-88`, `COMPUBEAT-78`, `TUBE STACK-59`, `MONOLITH-D`), an autonomous quirky AI band director, and external MIDI controller locking.
+**Aureustaur GitHub Migration Release** — updates all repository URLs, packaging metadata, and in-app updater endpoints (`Aureustaur/fun-key-synth`) following the GitHub repository transfer.
+
+Includes all features from **v1.8.0** (Live Jam Turntable FX, Interactive Hardware Rack, and Procedural Play):
 
 ### Live Jam Turntable & Beat-Repeat Performance Strip (`src/engine.rs`, `src/dsp/fx.rs`, `src/ui.rs`)
 - **Selectable Stutter Length (`1/4` .. `1/64`):** Upgraded **`STUTTER`** with 1-click division pills (`1/4`, `1/8`, `1/8T`, `1/16`, `1/32`, `1/64`, plus right-click cycling), freeze-on-hold buffer locking, and loop-seam crossfading so you can sweep stutter speeds mid-hold with zero clicks.
@@ -20,9 +22,9 @@
 - **KeyStep / External MIDI Locking & Channel Filter:** Selectable MIDI input channel (`All` or `Ch 1–16`), **MIDI Target Lock** (`Lock Here`) so external controllers stay pinned to your chosen synth while tweaking drums on other tabs, new `TrackLeslieMix` / `TrackLeslieSpeed` MIDI CC targets, and uninterrupted sustained live notes across sequencer steps.
 
 ### Installation
-- **Debian / Ubuntu:** `sudo apt install ./fun-key-synth_1.8.0-1_amd64.deb`
-- **Fedora / RHEL / openSUSE:** `sudo dnf install ./fun-key-synth-1.8.0-1.x86_64.rpm` (or `sudo zypper install ./fun-key-synth-1.8.0-1.x86_64.rpm`)
-- **Arch / CachyOS:** `sudo pacman -U fun-key-synth-1.8.0-1-x86_64.pkg.tar.zst`
-- **Generic Linux:** Extract `fun-key-synth-v1.8.0-linux-x86_64.tar.gz` and run `./fun-key-synth`
+- **Debian / Ubuntu:** `sudo apt install ./fun-key-synth_1.8.1-1_amd64.deb`
+- **Fedora / RHEL / openSUSE:** `sudo dnf install ./fun-key-synth-1.8.1-1.x86_64.rpm` (or `sudo zypper install ./fun-key-synth-1.8.1-1.x86_64.rpm`)
+- **Arch / CachyOS:** `sudo pacman -U fun-key-synth-1.8.1-1-x86_64.pkg.tar.zst`
+- **Generic Linux:** Extract `fun-key-synth-v1.8.1-linux-x86_64.tar.gz` and run `./fun-key-synth`
 - **Windows:** Extract `fun-key-synth-windows-x86_64.zip` and run `fun-key-synth.exe`
 - **macOS:** Extract the `arm64` (Apple Silicon) or `x86_64` (Intel) `.tar.gz` archive and run `./fun-key-synth`
