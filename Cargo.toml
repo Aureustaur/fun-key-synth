@@ -35,7 +35,7 @@ opt-level = 3
 lto = "thin"
 
 [package.metadata.deb]
-maintainer = "Aureus K'Tharr <morninglowe@gmail.com>"
+maintainer = "Aureus K'Tharr <space-bear-taur@proton.me>"
 copyright = "2026, Aureus K'Tharr"
 license-file = ["LICENSE", "0"]
 extended-description = """\nFun Key Synth is a standalone desktop music studio built in Rust featuring a Vibe Studio, Auto-Chord / Auto-Beat groovebox, local Party Mode song generator, Sound Lab hardware synth rack, and Volca-style 8-part performance sampler."""
