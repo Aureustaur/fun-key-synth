@@ -66,7 +66,7 @@ Priority: optional
 Architecture: amd64
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: Morgan Lowe <space-bear-taur@proton.me>
-Homepage: https://github.com/morganlowe/fun-key-synth
+Homepage: https://github.com/Aureustaur/fun-key-synth
 Depends: libc6 (>= 2.34), libasound2t64 | libasound2, libxkbcommon0, libgl1, libegl1, libwayland-client0 | libx11-6
 Description: Fun Key Synth — Analog Vibe Studio & 8-Part Performance Sampler
  A beginner-friendly analog vibe studio, Auto-Chord / Auto-Beat groovebox,

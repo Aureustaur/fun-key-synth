@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const RELEASES_URL: &str = "https://github.com/morganlowe/fun-key-synth/releases/latest";
-const API_LATEST_URL: &str = "https://api.github.com/repos/morganlowe/fun-key-synth/releases/latest";
+pub const RELEASES_URL: &str = "https://github.com/Aureustaur/fun-key-synth/releases/latest";
+const API_LATEST_URL: &str = "https://api.github.com/repos/Aureustaur/fun-key-synth/releases/latest";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum StudioTheme {

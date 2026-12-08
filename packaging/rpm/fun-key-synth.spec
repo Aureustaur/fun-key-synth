@@ -9,7 +9,7 @@ Version:        %{_version}
 Release:        1
 Summary:        Beginner-friendly analog vibe studio & 8-part performance sampler
 License:        GPL-3.0-or-later
-URL:            https://github.com/morganlowe/fun-key-synth
+URL:            https://github.com/Aureustaur/fun-key-synth
 ExclusiveArch:  x86_64
 
 Requires:       libxkbcommon.so.0()(64bit)

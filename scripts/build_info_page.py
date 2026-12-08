@@ -85,7 +85,7 @@ def build_assets_section(assets_dir: Path | None, exclude_names: set[str]) -> st
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build standalone release info HTML page.")
     parser.add_argument("--tag", required=True, help="Release tag (e.g. v1.3.0)")
-    parser.add_argument("--repo", default="morganlowe/fun-key-synth", help="GitHub repo (owner/name)")
+    parser.add_argument("--repo", default="Aureustaur/fun-key-synth", help="GitHub repo (owner/name)")
     parser.add_argument("--readme", default="README.md", help="Path to README.md")
     parser.add_argument("--release-notes", default="", help="Optional path to release notes markdown")
     parser.add_argument("--assets-dir", default="", help="Optional directory containing release files")
