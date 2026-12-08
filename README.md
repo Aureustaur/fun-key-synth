@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/morganlowe/fun-key-synth/releases/latest"><strong>⬇ Download Latest Release (v1.8.0)</strong></a>
+  <a href="https://github.com/Aureustaur/fun-key-synth/releases/latest"><strong>⬇ Download Latest Release (v1.8.0)</strong></a>
   &nbsp;·&nbsp;
   <a href="#visual-tour">Screenshots</a>
   &nbsp;·&nbsp;
@@ -39,9 +39,9 @@ Most DAWs and grooveboxes bury beginners under empty timelines, raw MIDI numbers
 
 ## Installation
 
-Prebuilt packages for **Debian/Ubuntu (`.deb`)**, **Fedora / RHEL / openSUSE (`.rpm`)**, **Arch Linux / CachyOS (`.pkg.tar.zst`)**, **Windows (`.zip`)**, and **Generic Linux (`.tar.gz`)** are available on the **[GitHub Releases](https://github.com/morganlowe/fun-key-synth/releases/latest)** page.
+Prebuilt packages for **Debian/Ubuntu (`.deb`)**, **Fedora / RHEL / openSUSE (`.rpm`)**, **Arch Linux / CachyOS (`.pkg.tar.zst`)**, **Windows (`.zip`)**, and **Generic Linux (`.tar.gz`)** are available on the **[GitHub Releases](https://github.com/Aureustaur/fun-key-synth/releases/latest)** page.
 
-- **Download & full release notes:** [github.com/morganlowe/fun-key-synth/releases](https://github.com/morganlowe/fun-key-synth/releases/latest)
+- **Download & full release notes:** [github.com/Aureustaur/fun-key-synth/releases](https://github.com/Aureustaur/fun-key-synth/releases/latest)
 - **Debian / Ubuntu:** `sudo apt install ./fun-key-synth_1.8.0-1_amd64.deb`
 - **Fedora / RHEL / openSUSE:** `sudo dnf install ./fun-key-synth-1.8.0-1.x86_64.rpm` (or `sudo zypper install ./fun-key-synth-1.8.0-1.x86_64.rpm`)
 - **Arch / CachyOS:** `sudo pacman -U fun-key-synth-1.8.0-1-x86_64.pkg.tar.zst`
@@ -54,7 +54,7 @@ Prebuilt packages for **Debian/Ubuntu (`.deb`)**, **Fedora / RHEL / openSUSE (`.
 Install the Rust toolchain (`rustup`) and, on Linux, ALSA + Wayland/X11 development libraries (`alsa-lib` / `libasound2-dev`), then run:
 
 ```sh
-git clone https://github.com/morganlowe/fun-key-synth.git
+git clone https://github.com/Aureustaur/fun-key-synth.git
 cd fun-key-synth
 cargo run --release
 ```
