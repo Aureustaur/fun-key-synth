@@ -65,7 +65,7 @@ Section: sound
 Priority: optional
 Architecture: amd64
 Installed-Size: ${INSTALLED_SIZE}
-Maintainer: Morgan Lowe <space-bear-taur@proton.me>
+Maintainer: Aureus K'Tharr <space-bear-taur@proton.me>
 Homepage: https://github.com/Aureustaur/fun-key-synth
 Depends: libc6 (>= 2.34), libasound2t64 | libasound2, libxkbcommon0, libgl1, libegl1, libwayland-client0 | libx11-6
 Description: Fun Key Synth — Analog Vibe Studio & 8-Part Performance Sampler
