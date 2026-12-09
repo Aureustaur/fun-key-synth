@@ -1,26 +1,23 @@
-<p align="center">
+<div align="center">
+  <a id="readme-top"></a>
   <img src="packaging/fun-key-synth.png" alt="Fun Key Synth Icon" width="128" />
-</p>
 
-<h1 align="center">Fun Key Synth</h1>
+  # Fun Key Synth
 
-<p align="center">
-  <strong>A beginner-friendly analog vibe studio, Auto-Chord / Auto-Beat groovebox, local Party Mode song generator, and Volca-style 8-part performance sampler — built in Rust.</strong>
-</p>
+  **Local-first groovebox, auto-chord generator, and 8-part performance sampler in Rust. No account, no AI, no telemetry.**
 
-<p align="center">
-  <a href="https://github.com/Aureustaur/fun-key-synth/releases/latest"><strong>⬇ Download Latest Release (v1.8.1)</strong></a>
-  &nbsp;·&nbsp;
-  <a href="#visual-tour">Screenshots</a>
-  &nbsp;·&nbsp;
-  <a href="#what-it-does">What It Does</a>
-  &nbsp;·&nbsp;
-  <a href="#how-it-works">How It Works</a>
-  &nbsp;·&nbsp;
-  <a href="#controls--shortcuts">Controls</a>
-  &nbsp;·&nbsp;
-  <a href="#installation">Install</a>
-</p>
+  [![Version: v1.8.1](https://img.shields.io/badge/Version-v1.8.1-success.svg)](https://github.com/Aureustaur/fun-key-synth/releases)
+  [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+  [![Platform: Linux | Windows | macOS](https://img.shields.io/badge/Platform-Linux_%7C_Windows_%7C_macOS-orange.svg)](#installation)
+  [![Stack: Rust | egui | cpal](https://img.shields.io/badge/Stack-Rust_%7C_egui_%7C_cpal-red.svg)](#how-it-works)
+  [![Local-First: No Account | No Telemetry](https://img.shields.io/badge/Local--First-No_Account_%7C_No_Telemetry-success.svg)](#what-is-fun-key-synth)
+
+  [**Releases**](https://github.com/Aureustaur/fun-key-synth/releases/latest) · [**Report Bug**](https://github.com/Aureustaur/fun-key-synth/issues) · [**Request Feature**](https://github.com/Aureustaur/fun-key-synth/issues) · [**Security**](SECURITY.md)
+
+  ---
+
+  [What It Does](#what-it-does) · [Install](#installation) · [Screenshots](#visual-tour) · [How It Works](#how-it-works) · [Controls](#controls--shortcuts) · [License](#license)
+</div>
 
 ---
 
@@ -265,6 +262,14 @@ You are free to use, study, modify, and redistribute this software — and any d
 
 ---
 
-<p align="center">
-  <sub>Built with Rust, <code>eframe</code>/<code>egui</code>, <code>cpal</code>, <code>symphonia</code>, and <code>hound</code>.</sub>
-</p>
+<div align="center">
+  <br />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bear-built-logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/bear-built-logo-light.png" />
+    <img src="assets/bear-built-logo-dark.png" alt="Bear Built" width="180" />
+  </picture>
+  <p><strong>Created and Engineered by Aureus K'Tharr</strong></p>
+  <p><sub>Built with Rust, <code>eframe</code>/<code>egui</code>, <code>cpal</code>, <code>symphonia</code>, and <code>hound</code>.</sub></p>
+  <p><a href="#readme-top">↑ Back to top</a></p>
+</div>
